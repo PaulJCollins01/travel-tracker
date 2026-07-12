@@ -47,13 +47,26 @@ the user's file records only which place holds which status.
 {
   "version": 1,
   "places": [
-    { "id": "country:PRT",      "level": "country",    "name": "Portugal",    "status": "visited" },
-    { "id": "region:2007967579","level": "region",     "name": "Lisboa",      "status": "lived" },
-    { "id": "city:38.72,-9.14", "level": "city",       "name": "Lisbon",      "coords": [38.7223, -9.1393], "status": "visited" },
-    { "id": "attr:osm:157443",  "level": "attraction", "name": "Belém Tower", "coords": [38.6916, -9.2160], "status": "want" }
+    { "id": "country:PRT",      "level": "country",    "name": "Portugal",    "status": "visited", "updatedAt": "2026-07-12T10:04:11.000Z" },
+    { "id": "region:2007967579","level": "region",     "name": "Lisboa",      "status": "lived",   "updatedAt": "2026-07-12T10:05:02.000Z" },
+    { "id": "city:38.72,-9.14", "level": "city",       "name": "Lisbon",      "coords": [38.7223, -9.1393], "status": "visited", "updatedAt": "2026-07-12T10:06:40.000Z" },
+    { "id": "attr:osm:157443",  "level": "attraction", "name": "Belém Tower", "coords": [38.6916, -9.2160], "status": "want",    "updatedAt": "2026-07-12T10:07:15.000Z" },
+    { "id": "country:ESP",      "level": "country",    "name": "Spain",       "status": null,      "updatedAt": "2026-07-12T10:09:01.000Z" }
   ]
 }
 ```
+
+Two fields exist purely to make the merge correct, and both were missed on the
+first pass through this design:
+
+- **`updatedAt`** (ISO 8601, UTC). "Last edit wins" is meaningless without a
+  per-place timestamp to compare. It is set on every status change.
+- **`status: null` is a tombstone, not a deletion.** Clearing a place keeps the
+  record with `status: null` and a fresh `updatedAt`. If clearing *removed* the
+  record instead, a merge would see the place present on the other device and
+  absent locally, conclude it was simply new there, and **resurrect it** —
+  clearing a country on the laptop would silently undo itself from the phone.
+  Records with `status: null` render as unmarked and are hidden from the list.
 
 Areas (countries, regions) are keyed by codes already present in the Natural
 Earth properties, so a click resolves directly to an ID. Precisely:
@@ -201,10 +214,31 @@ replacing the held key with a login, which is the main reason to migrate later.
 - The list panel sits beside the map on desktop and becomes a tab on mobile.
   Clicking an entry flies the map to it.
 
-Colours must remain distinguishable over map tiles and readable with colour
-vision deficiency — the most common failure mode for map palettes. The palette
-will be chosen and contrast-validated using the `dataviz` skill rather than
-picked by eye.
+### Palette (validated)
+
+| Status | Colour |
+|--------|--------|
+| Lived | `#2a78d6` blue |
+| Visited | `#1baf7a` green |
+| Want to go | `#eda100` gold |
+| Unmarked | no fill; hairline boundary only |
+
+Validated with the `dataviz` skill's checker against the actual OpenStreetMap
+tile colours (land `#f2efe9`, water `#aad3df`) rather than a flat chart surface.
+Worst-case colour-vision-deficiency separation is ΔE 47.2 against a target of
+≥12, so the three statuses stay distinct under protanopia, deuteranopia and
+tritanopia.
+
+The checker raises a contrast warning — translucent fills over map tiles fall
+below 3:1 — which obliges **relief through a second channel**, not colour alone:
+
+- the legend is always on screen;
+- clicking a place names its status in words;
+- **the list view is the required table view** — every place and its status in
+  text.
+
+Polygons therefore use a ~0.6-opacity fill with a full-opacity stroke in the same
+hue, so the boundary stays crisp against busy tiles.
 
 ## Error handling
 
