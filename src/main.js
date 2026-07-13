@@ -37,10 +37,19 @@ const searchInput = document.getElementById("search-input");
 const searchLevel = document.getElementById("search-level");
 const searchResults = document.getElementById("search-results");
 
+// Nominatim requests can resolve out of order (an earlier, slower request
+// can finish after a later, faster one). `searchSeq` is a monotonically
+// increasing token: each debounce cycle claims the next value before
+// awaiting search(), and only the request holding the *current* value is
+// allowed to write to the DOM when it resolves. This closes two races:
+// stale results overwriting fresher ones, and an in-flight response
+// repopulating the dropdown after the user has cleared the input.
 let debounceTimer;
+let searchSeq = 0;
 searchInput.addEventListener("input", () => {
   clearTimeout(debounceTimer);
   debounceTimer = setTimeout(async () => {
+    const mySeq = ++searchSeq;
     const q = searchInput.value.trim();
     if (q.length < 3) {
       searchResults.hidden = true;
@@ -49,6 +58,7 @@ searchInput.addEventListener("input", () => {
     }
 
     const found = await search(q, { level: searchLevel.value });
+    if (mySeq !== searchSeq) return; // a newer request has since superseded this one
     searchResults.hidden = found.length === 0;
     // r.label is straight from Nominatim's display_name — an arbitrary,
     // attacker-influenceable string. escapeHtml() is mandatory here; this
