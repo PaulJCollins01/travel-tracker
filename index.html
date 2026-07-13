@@ -30,6 +30,28 @@
       </div>
       <aside id="list-panel" aria-label="Your marked places"></aside>
     </main>
+    <dialog id="token-dialog">
+      <form method="dialog">
+        <h2>Connect sync</h2>
+        <p>
+          Paste a GitHub fine-grained token with <strong>Contents: read &amp; write</strong>
+          scoped to the <code>travel-tracker-data</code> repository only. The token is
+          stored in this browser's local storage and sent only to
+          <code>api.github.com</code> — never anywhere else, never logged.
+        </p>
+        <input
+          id="token-input"
+          type="password"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="github_pat_…"
+        />
+        <menu>
+          <button id="token-cancel" value="cancel">Work offline</button>
+          <button id="token-save" value="save">Save</button>
+        </menu>
+      </form>
+    </dialog>
     <script src="./vendor/leaflet.js"></script>
     <script type="module" src="./src/main.js"></script>
   </body>
