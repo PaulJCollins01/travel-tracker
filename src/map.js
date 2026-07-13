@@ -31,7 +31,7 @@ function popupHtml(place, level) {
 
 export const countryIdOf = (f) => `country:${f.properties.adm0_a3}`;
 
-export function createMap({ el, store }) {
+export function createMap({ el, store, syncStatusEl }) {
   const map = L.map(el).setView([30, 0], 2);
 
   L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
@@ -42,7 +42,16 @@ export function createMap({ el, store }) {
 
   // Shared by the country and region layers — they differ only in id and level,
   // and duplicating this would let the two drift apart.
-  function openAreaPopup(layer, id, level, name) {
+  //
+  // `countryCode` (region's adm0_a3) is threaded through here only for
+  // regions and persisted onto the place record by setStatus below. Without
+  // it, a region place has no country association at all: its Leaflet layer
+  // only exists once that country's region GeoJSON has been fetched, which
+  // (a) only happens lazily and (b) is lost on every reload since the
+  // Regions overlay is off by default — so flyToPlace (see below) would have
+  // no way to know which per-country file to (re)load to find the layer
+  // again.
+  function openAreaPopup(layer, id, level, name, countryCode) {
     const place = store.get(id) ?? { status: null };
     const popup = L.popup()
       .setLatLng(layer.getBounds().getCenter())
@@ -51,7 +60,8 @@ export function createMap({ el, store }) {
 
     popup.getElement().querySelectorAll("button").forEach((btn) => {
       btn.addEventListener("click", () => {
-        store.setStatus({ id, level, name }, btn.dataset.status || null);
+        const input = countryCode ? { id, level, name, countryCode } : { id, level, name };
+        store.setStatus(input, btn.dataset.status || null);
         map.closePopup();
       });
     });
@@ -87,7 +97,7 @@ export function createMap({ el, store }) {
         // stopPropagation/_findEventTargets implementation, not in a
         // browser — see task-7-report.md.
         L.DomEvent.stopPropagation(e);
-        openAreaPopup(layer, regionIdOf(f), "region", f.properties.name);
+        openAreaPopup(layer, regionIdOf(f), "region", f.properties.name, f.properties.adm0_a3);
       }),
   });
 
@@ -185,17 +195,46 @@ export function createMap({ el, store }) {
 
   // Single entry point for "move the map to this place", regardless of
   // whether it's a point (city/attraction, has `coords`) or an area (country/
-  // region, no `coords` — must fit to its polygon's bounds instead). A layer
-  // not currently loaded (e.g. a region whose country hasn't been panned to
-  // yet) is a silent no-op rather than a thrown error, since there is no
-  // stronger action to fall back to without fetching data the user hasn't
-  // asked to see.
-  function flyToPlace(place) {
+  // region, no `coords` — must fit to its polygon's bounds instead).
+  //
+  // Countries are always found: countryLayer is loaded eagerly at startup.
+  // Regions are the hard case — region GeoJSON is fetched lazily per country
+  // and the Regions overlay is OFF by default, so on a fresh page load
+  // findAreaLayer() misses for essentially every previously-marked region,
+  // not just an edge case. Rather than accept that as a silent no-op, we
+  // reuse the map's own per-country region loader (showRegionsFor) to fetch
+  // just that one country's file — never all 251 — and retry the lookup.
+  //
+  // That only works if the place record carries a countryCode (persisted by
+  // openAreaPopup going forward). Regions marked before this fix shipped
+  // have no countryCode, and recovering one would mean scanning every
+  // country's region file for a matching ne_id — a potentially large
+  // number of fetches for something that used to silently do nothing at
+  // all. Instead of either extreme (expensive recovery vs. continued silent
+  // failure), we say so plainly via #sync-status so the user understands
+  // why nothing happened and what to do (re-mark it) — silent failure is
+  // the one option ruled out.
+  async function flyToPlace(place) {
     if (place?.coords) {
       map.flyTo(place.coords, 10);
       return;
     }
-    const layer = place && findAreaLayer(place.id);
+    if (!place) return;
+
+    let layer = findAreaLayer(place.id);
+    if (!layer && place.level === "region") {
+      if (place.countryCode) {
+        await showRegionsFor(place.countryCode);
+        layer = findAreaLayer(place.id);
+      } else {
+        if (syncStatusEl) {
+          syncStatusEl.textContent =
+            `Can't jump to "${place.name}" — it was marked before the app tracked which ` +
+            `country a region belongs to. Re-mark it on the map to fix this for good.`;
+        }
+        return;
+      }
+    }
     if (layer) map.fitBounds(layer.getBounds());
   }
 

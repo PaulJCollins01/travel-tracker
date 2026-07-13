@@ -13,6 +13,7 @@ await store.load();
 const { map, loadCountries, renderPins, flyToPlace } = createMap({
   el: document.getElementById("map"),
   store,
+  syncStatusEl: syncStatus,
 });
 
 // The list view is also the text alternative the palette's contrast warning

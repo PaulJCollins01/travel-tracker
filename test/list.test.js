@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { filterPlaces } from "../src/list.js";
+import { filterPlaces, groupLabel } from "../src/list.js";
 
 const places = [
   { id: "country:PRT", level: "country", name: "Portugal", status: "visited", updatedAt: "2026-01-01T00:00:00Z" },
@@ -31,5 +31,17 @@ describe("filterPlaces", () => {
 
   it("returns everything marked when no filters are given", () => {
     expect(filterPlaces(places, {})).toHaveLength(3);
+  });
+});
+
+describe("groupLabel", () => {
+  it("pluralises irregular levels correctly instead of naively appending 's'", () => {
+    expect(groupLabel("country")).toBe("Countries");
+    expect(groupLabel("city")).toBe("Cities");
+  });
+
+  it("pluralises the regular levels too", () => {
+    expect(groupLabel("region")).toBe("Regions");
+    expect(groupLabel("attraction")).toBe("Attractions");
   });
 });
