@@ -17,12 +17,14 @@ const encode = (str) => btoa(Array.from(new TextEncoder().encode(str), (b) => St
 
 // Best-effort read of a JSON error body. GitHub error responses are usually
 // JSON, but a body-parsing failure here must never mask the real HTTP error
-// with something less informative — fall back to an empty object.
+// with something less informative — fall back to an empty object, and tell
+// the caller the parse failed so it can be told apart from a body that
+// genuinely parsed to `{}`.
 async function readBody(res) {
   try {
-    return await res.json();
+    return { body: await res.json(), unreadable: false };
   } catch {
-    return {};
+    return { body: {}, unreadable: true };
   }
 }
 
@@ -40,7 +42,7 @@ export function createGithubAdapter({ owner, repo, path, token, branch = "main",
   // accurate message.
   async function tokenOrRateLimitError(res) {
     const remaining = typeof res.headers?.get === "function" ? res.headers.get("x-ratelimit-remaining") : null;
-    const body = await readBody(res);
+    const { body } = await readBody(res);
     const rateLimited = remaining === "0" || /rate limit/i.test(body?.message ?? "");
     if (rateLimited) {
       return new Error("GitHub rate limit exceeded. Try again later.");
@@ -58,6 +60,19 @@ export function createGithubAdapter({ owner, repo, path, token, branch = "main",
       if (!res.ok) throw new Error(`GitHub load failed: ${res.status}`);
 
       const body = await res.json();
+      // GitHub's Contents API refuses to return file content over 1 MB: it
+      // responds 200 with `encoding: "none"` and `content: ""` (size still
+      // populated) instead of erroring. Left unchecked, that empty content
+      // hits JSON.parse below and dies with a cryptic "Unexpected end of
+      // JSON input" that gives the user no idea what actually happened.
+      // Detect it explicitly and say what's wrong instead.
+      const oversize = body.encoding === "none" || (!body.content && (body.size ?? 0) > 0);
+      if (oversize) {
+        throw new Error(
+          "This file is larger than the 1 MB limit GitHub's Contents API can return. " +
+            "Shrink the data file, or switch to the Git Data (blobs) API / Git LFS to load it."
+        );
+      }
       return { doc: JSON.parse(decode(body.content)), revision: body.sha };
     },
 
@@ -68,7 +83,7 @@ export function createGithubAdapter({ owner, repo, path, token, branch = "main",
         body: JSON.stringify({
           message: "Update places",
           branch,
-          content: encode(JSON.stringify(doc, null, 2)),
+          content: encode(JSON.stringify(doc)),
           ...(revision ? { sha: revision } : {}),
         }),
       });
@@ -82,8 +97,26 @@ export function createGithubAdapter({ owner, repo, path, token, branch = "main",
         // means exactly the same thing (the file changed under us) and must
         // be treated as a conflict so the store re-loads (getting the real
         // sha), merges, and retries instead of hard-failing forever.
-        const body = await readBody(res);
-        if (/sha/i.test(body?.message ?? "")) throw new ConflictError();
+        //
+        // Two things make that classification unreliable if we only look at
+        // the message text:
+        //  - An unreadable body (e.g. a corporate proxy swaps in an HTML
+        //    error page) makes `readBody` fall back to `{}`, missing the sha
+        //    text entirely and reinstating this same first-write-race bug
+        //    through a different door.
+        //  - `revision == null` means we sent the PUT with no sha at all; a
+        //    422 in that situation is only ever the file already existing
+        //    (nothing else about a sha-less write can be "invalid"), so it's
+        //    a conflict regardless of what the body says or whether it could
+        //    be read. The store bounds retries at 3, so guessing conflict
+        //    here is cheap; guessing wrong the other way strands the device.
+        // A message match is still worth keeping for the case where we DID
+        // send a sha and the response mentions it (e.g. a sha mismatch), but
+        // it must be a real word "sha", not a substring of an unrelated word
+        // like "Shanghai" or "shall".
+        const { body, unreadable } = await readBody(res);
+        const mentionsSha = /"sha" wasn't supplied|\bsha\b/i.test(body?.message ?? "");
+        if (unreadable || revision == null || mentionsSha) throw new ConflictError();
         throw new Error(`GitHub save failed: ${res.status}`);
       }
       if (res.status === 401 || res.status === 403) {

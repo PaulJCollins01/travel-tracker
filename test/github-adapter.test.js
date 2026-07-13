@@ -94,14 +94,49 @@ describe("github adapter", () => {
   });
 
   it("does not treat every 422 as a conflict when the body doesn't mention sha", async () => {
+    // A revision IS present here: a sha-less PUT (revision null) is now always
+    // treated as a conflict (see the "unreadable/sha-less 422" test below), so
+    // this case - an unrelated validation error while we DID send a sha - is
+    // the one that should still surface as a plain failure.
     const fetchFn = vi.fn(async () => ({
       ok: false, status: 422,
       json: async () => ({ message: "Some other validation error." }),
     }));
     const adapter = createGithubAdapter(opts(fetchFn));
-    await expect(adapter.save({ version: 1, places: [] }, null)).rejects.not.toMatchObject({
+    await expect(adapter.save({ version: 1, places: [] }, "current-sha")).rejects.not.toMatchObject({
       name: "ConflictError",
     });
+  });
+
+  it("does not treat a 422 mentioning an unrelated word containing 'sha' (Shanghai) as a conflict", async () => {
+    const fetchFn = vi.fn(async () => ({
+      ok: false, status: 422,
+      json: async () => ({ message: "Validation failed: Shanghai is not a valid value" }),
+    }));
+    const adapter = createGithubAdapter(opts(fetchFn));
+    await expect(adapter.save({ version: 1, places: [] }, "current-sha")).rejects.not.toMatchObject({
+      name: "ConflictError",
+    });
+  });
+
+  it("raises ConflictError on a 422 with an unparseable body, even off the first-write race (unreadable body implies a stale/sha-less write)", async () => {
+    const fetchFn = vi.fn(async () => ({
+      ok: false, status: 422,
+      json: async () => { throw new Error("not json (e.g. a proxy's HTML error page)"); },
+    }));
+    const adapter = createGithubAdapter(opts(fetchFn));
+    await expect(adapter.save({ version: 1, places: [] }, null)).rejects.toMatchObject({
+      name: "ConflictError",
+    });
+  });
+
+  it("throws a clear, actionable error when the Contents API reports a file too large to return (encoding: none)", async () => {
+    const fetchFn = vi.fn(async () => ({
+      ok: true, status: 200,
+      json: async () => ({ content: "", encoding: "none", size: 1_500_000, sha: "big-sha" }),
+    }));
+    const adapter = createGithubAdapter(opts(fetchFn));
+    await expect(adapter.load()).rejects.toThrow(/too large|1 ?MB/i);
   });
 
   it("treats a 422 with an unparseable (non-JSON) body as a plain failure, not a crash", async () => {
