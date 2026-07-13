@@ -1,6 +1,7 @@
 import { createStore } from "./store.js";
 import { createLocalAdapter } from "./adapters/local.js";
 import { createMap } from "./map.js";
+import { createList } from "./list.js";
 import { search } from "./search.js";
 import { escapeHtml } from "./dom.js";
 
@@ -9,10 +10,17 @@ const syncStatus = document.getElementById("sync-status");
 const store = createStore(createLocalAdapter());
 await store.load();
 
-// `map` is needed by the list view in Task 9 (fly-to), so keep it in scope.
-const { map, loadCountries, renderPins } = createMap({
+const { map, loadCountries, renderPins, flyToPlace } = createMap({
   el: document.getElementById("map"),
   store,
+});
+
+// The list view is also the text alternative the palette's contrast warning
+// requires: every row states name and status in words, never colour alone.
+createList({
+  el: document.getElementById("list-panel"),
+  store,
+  onSelect: flyToPlace,
 });
 try {
   await loadCountries();

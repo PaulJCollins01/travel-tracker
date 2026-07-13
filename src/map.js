@@ -166,6 +166,39 @@ export function createMap({ el, store }) {
   };
   store.subscribe(refresh);
 
+  // Areas (countries/regions) have no `coords` of their own — their shape
+  // lives in countryLayer/regionLayer, keyed by feature, not by our place id.
+  // This is the one place that knows how to map a place id back to its
+  // Leaflet layer, so the list view (Task 9) can fly to an area without
+  // reaching into countryLayer/regionLayer/*Idof itself.
+  function findAreaLayer(id) {
+    let found = null;
+    countryLayer.eachLayer((layer) => {
+      if (!found && countryIdOf(layer.feature) === id) found = layer;
+    });
+    if (found) return found;
+    regionLayer.eachLayer((layer) => {
+      if (!found && regionIdOf(layer.feature) === id) found = layer;
+    });
+    return found;
+  }
+
+  // Single entry point for "move the map to this place", regardless of
+  // whether it's a point (city/attraction, has `coords`) or an area (country/
+  // region, no `coords` — must fit to its polygon's bounds instead). A layer
+  // not currently loaded (e.g. a region whose country hasn't been panned to
+  // yet) is a silent no-op rather than a thrown error, since there is no
+  // stronger action to fall back to without fetching data the user hasn't
+  // asked to see.
+  function flyToPlace(place) {
+    if (place?.coords) {
+      map.flyTo(place.coords, 10);
+      return;
+    }
+    const layer = place && findAreaLayer(place.id);
+    if (layer) map.fitBounds(layer.getBounds());
+  }
+
   // Point places (cities, attractions) are re-rendered wholesale on every
   // change. There are tens of these, not thousands, so simplicity beats
   // diffing.
@@ -204,5 +237,5 @@ export function createMap({ el, store }) {
 
   store.subscribe(renderPins);
 
-  return { map, loadCountries, refresh, openAreaPopup, renderPins };
+  return { map, loadCountries, refresh, openAreaPopup, renderPins, flyToPlace };
 }

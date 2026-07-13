@@ -49,11 +49,13 @@ body {
 main {
   flex: 1 1 auto;
   min-height: 0;
+  display: flex;
   position: relative;
 }
 
 #map {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   height: 100%;
   background: #dfe3e8;
 }
@@ -159,4 +161,114 @@ main {
   margin-top: 0.15rem;
   color: var(--muted);
   font-size: 0.85rem;
+}
+
+/* The list is the accessibility relief for the map's contrast warning: every
+   row states a place's status as text, not just as a coloured dot. */
+#list-panel {
+  flex: 0 0 20rem;
+  width: 20rem;
+  height: 100%;
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 0.75rem;
+  border-left: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 0.875rem;
+}
+
+.list-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-bottom: 0.5rem;
+}
+
+.list-filters input,
+.list-filters select {
+  font: inherit;
+  padding: 0.35rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 0.25rem;
+  background: #fff;
+}
+
+.list-filters input {
+  flex: 1 1 100%;
+}
+
+.list-count {
+  margin-bottom: 0.5rem;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+#list-panel h2 {
+  margin: 0.75rem 0 0.25rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+}
+
+#list-panel ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+#list-panel li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0.25rem;
+  border-radius: 0.25rem;
+  cursor: pointer;
+}
+
+#list-panel li:hover,
+#list-panel li:focus {
+  background: #f2f2f2;
+  outline: none;
+}
+
+#list-panel .dot {
+  display: inline-block;
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+
+#list-panel .name {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#list-panel .status {
+  color: var(--muted);
+  font-size: 0.8rem;
+  flex: 0 0 auto;
+}
+
+@media (max-width: 40rem) {
+  main {
+    flex-direction: column;
+  }
+
+  #map {
+    flex: 1 1 auto;
+    height: auto;
+  }
+
+  #list-panel {
+    flex: 0 0 40vh;
+    width: 100%;
+    height: 40vh;
+    border-left: none;
+    border-top: 1px solid var(--border);
+  }
 }
