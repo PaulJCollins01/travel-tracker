@@ -2,6 +2,7 @@ import { createStore } from "./store.js";
 import { createLocalAdapter } from "./adapters/local.js";
 import { createGithubAdapter } from "./adapters/github.js";
 import { createSyncAdapter, readToken, saveToken, clearToken, isTokenError } from "./sync.js";
+import { bannerState } from "./banner.js";
 import { createMap } from "./map.js";
 import { createList } from "./list.js";
 import { search } from "./search.js";
@@ -31,40 +32,60 @@ const store = createStore(adapter);
 //
 // Never claim data is synced when it isn't: under-claiming ("working
 // offline") is fine, over-claiming ("synced") when a write actually failed
-// is the one thing this banner must never do. `mode` is the single source
-// of truth for what's rendered; every place that changes it is listed below.
-//   "offline"     — no token configured, or the user chose "Work offline".
-//   "token-bad"   — a saved token was rejected by GitHub; needs re-pasting.
-//   "remote-down" — a token is configured but the remote was unreachable on
-//                   load (e.g. no network) — running off the cached copy,
-//                   NOT the same as "synced".
-//   "syncing"     — a flush to the remote is in flight.
-//   "synced"      — the last flush to the remote succeeded and nothing is dirty.
-//   "pending"     — there's a local edit not yet flushed (still in the debounce window).
-//   "error"       — a flush to the remote failed for a reason other than a bad token
-//                   (e.g. offline, rate-limited, conflict retries exhausted).
-let mode = token ? "syncing" : "offline";
+// is the one thing this banner must never do. The actual state machine
+// lives in ./banner.js as a pure, unit-tested function — this file only
+// keeps the handful of flags that feed it and calls it before every render.
+//
+//   remoteDead      — latched true once a saved token is rejected by GitHub
+//                      this session (never reset back to false: the only way
+//                      out is reconnecting, which reloads the page). THIS is
+//                      the fix for the Critical over-claim bug: it used to be
+//                      folded into the same variable that drove rendering,
+//                      and a single subsequent edit silently erased the latch
+//                      (see git history / banner.js's doc comment for the
+//                      full mechanism). Keeping it in its own variable that
+//                      only ever goes false -> true makes that unreachable.
+//   pending         — there's a local edit not yet flushed to the remote.
+//   syncing         — a flush to the remote is currently in flight.
+//   error           — the last flush attempt failed for a reason other than
+//                      a bad token (offline, rate-limited, conflict retries
+//                      exhausted); cleared the next time a flush succeeds.
+//   lastLoadSource  — "remote" | "local" | null: where the data currently in
+//                      memory last genuinely came from. Only ever set to
+//                      "remote" by a load or flush that actually reached
+//                      GitHub — never by one that short-circuited locally
+//                      because remoteDead is true — so bannerState() can
+//                      never be tricked into rendering "synced" off a write
+//                      that never left the browser.
+let remoteDead = false;
+let pending = false;
+let syncing = false;
+let error = false;
+let lastLoadSource = null;
 
 function renderBanner() {
-  syncStatus.innerHTML = "";
-  syncStatus.classList.toggle("is-error", mode === "token-bad" || mode === "error");
+  const { state, message } = bannerState({
+    hasToken: Boolean(token),
+    remoteDead,
+    pending,
+    syncing,
+    lastLoadSource,
+    error,
+  });
 
+  syncStatus.innerHTML = "";
+  syncStatus.classList.toggle("is-error", state === "token-bad" || state === "error");
+
+  // textContent only — the message set is a fixed, hardcoded list in
+  // banner.js with nothing server-controlled ever interpolated into it.
   const text = document.createElement("span");
-  text.textContent = {
-    offline: "Working offline — changes saved on this device only",
-    "token-bad": "Your GitHub token was rejected — reconnect to resume syncing",
-    "remote-down": "Sync unavailable right now — showing the last saved copy on this device",
-    syncing: "Syncing to GitHub…",
-    synced: "Synced to GitHub",
-    pending: "Unsynced changes — saving…",
-    error: "Unsynced changes — will retry when back online",
-  }[mode];
+  text.textContent = message;
   syncStatus.appendChild(text);
 
-  if (mode === "offline" || mode === "token-bad") {
+  if (state === "offline" || state === "token-bad") {
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = mode === "token-bad" ? "Reconnect" : "Connect";
+    button.textContent = state === "token-bad" ? "Reconnect" : "Connect";
     button.addEventListener("click", () => {
       tokenInput.value = "";
       tokenDialog.showModal();
@@ -82,10 +103,22 @@ function renderBanner() {
 tokenDialog.addEventListener("close", () => {
   const value = tokenInput.value.trim();
   tokenInput.value = "";
+  // returnValue is only set to a button's `value` when that button actually
+  // submits the form. Dismissing a <dialog> with Escape runs the browser's
+  // default cancel behavior instead, which does NOT set returnValue — it's
+  // left holding whatever it was from a PREVIOUS open (or "" the very first
+  // time). Treating that leftover/empty value as equivalent to the explicit
+  // "Work offline" button (value="cancel") used to call clearToken()
+  // unconditionally in the else branch below — deleting a working,
+  // never-rejected token just because the user hit Escape or clicked
+  // outside the dialog. Only an explicit button click may change the token;
+  // anything else is a no-op (and doesn't reload, since nothing changed).
   if (tokenDialog.returnValue === "save" && value) {
     saveToken(value);
-  } else {
+  } else if (tokenDialog.returnValue === "cancel") {
     clearToken();
+  } else {
+    return;
   }
   location.reload();
 });
@@ -100,8 +133,7 @@ async function initialLoad() {
     // adapter's local-fallback branch (remote unreachable, but not a bad
     // token) resolves too, using the cached copy — getLastLoadSource() is
     // the only way to tell those apart and avoid over-claiming "synced".
-    if (!token) mode = "offline";
-    else mode = adapter.getLastLoadSource?.() === "remote" ? "synced" : "remote-down";
+    lastLoadSource = token ? adapter.getLastLoadSource?.() ?? null : null;
   } catch (err) {
     if (token && isTokenError(err)) {
       // A bad/expired token must never be silently treated as "offline" —
@@ -114,7 +146,7 @@ async function initialLoad() {
       // store from the intact local cache instead, and neither load() nor
       // save() hits the dead token again this session.
       adapter.disableRemote();
-      mode = "token-bad";
+      remoteDead = true; // latched: see the doc comment above this file's flags
       try {
         await store.load();
       } catch (localErr) {
@@ -123,8 +155,11 @@ async function initialLoad() {
     } else {
       // Anything else (e.g. the local cache itself failing to read, which
       // local.js is designed never to do) — don't crash the app over it.
+      // Leave lastLoadSource as-is (null on first load) rather than forcing
+      // an "offline" claim that would be wrong when a token IS configured;
+      // bannerState() renders that as "remote-down", which is honest: it
+      // isn't confirmed synced, whatever went wrong here.
       console.error(err);
-      mode = "offline";
     }
   }
   renderBanner();
@@ -221,32 +256,52 @@ searchInput.addEventListener("input", () => {
 // non-"synced" state whenever it hasn't — never optimistically claiming
 // success before the remote call resolves.
 //
-// `hasPendingEdit` shadows store.js's internal `dirty` flag (which isn't
-// exposed). It matters because store.flush() silently no-ops and resolves
-// immediately when nothing is dirty — flushPending() below calls flush()
-// unconditionally on every visibilitychange/pagehide, so without this guard
-// a spurious call with nothing to save would resolve "successfully" and
-// this wrapper would flip the banner to "Synced to GitHub" despite no
-// write ever reaching the remote.
-let hasPendingEdit = false;
-
+// `pending` (declared with the other banner flags above) shadows store.js's
+// internal `dirty` flag (which isn't exposed). It matters because
+// store.flush() silently no-ops and resolves immediately when nothing is
+// dirty — flushPending() below calls flush() unconditionally on every
+// visibilitychange/pagehide, so without this guard a spurious call with
+// nothing to save would resolve "successfully" and this wrapper would flip
+// the banner to "Synced to GitHub" despite no write ever reaching the remote.
 function runFlush() {
-  if (!hasPendingEdit) return Promise.resolve();
-  hasPendingEdit = false;
-  if (token && mode !== "token-bad") mode = "syncing";
+  if (!pending) return Promise.resolve();
+  pending = false;
+  // Only claim to be syncing if the remote is actually going to be tried.
+  // Once remoteDead is latched, store.flush() still runs (it must — the
+  // local-first save() inside the sync adapter writes to localStorage
+  // regardless, so an edit made after the remote died is never lost), but
+  // that call short-circuits to a local-only write without ever touching
+  // GitHub. Leaving `syncing` false here is belt-and-suspenders: bannerState()
+  // already renders "token-bad" ahead of "syncing" whenever remoteDead is
+  // true, so this can't leak into the UI either way, but it keeps the flags
+  // honest for their own sake.
+  if (token && !remoteDead) syncing = true;
   return store
     .flush()
     .then(() => {
-      mode = token && mode !== "token-bad" ? "synced" : "offline";
+      syncing = false;
+      // Only a flush that could have actually reached the remote (token
+      // present, remote not disabled) may claim the data is now synced.
+      // This is the other half of the Critical fix: a save that resolved
+      // because it short-circuited locally (remoteDead) must never set
+      // lastLoadSource to "remote" — even though, today, bannerState()'s
+      // own remoteDead check would already block "synced" from rendering,
+      // this keeps the underlying state truthful rather than relying
+      // solely on that ordering.
+      if (token && !remoteDead) {
+        lastLoadSource = "remote";
+        error = false;
+      }
     })
     .catch((err) => {
       console.error(err); // safe: adapters' error messages never include the token itself
-      hasPendingEdit = true; // the edit is still unflushed; keep saying so honestly
+      pending = true; // the edit is still unflushed; keep saying so honestly
+      syncing = false;
       if (token && isTokenError(err)) {
         adapter.disableRemote();
-        mode = "token-bad";
+        remoteDead = true; // latched: see the doc comment above this file's flags
       } else {
-        mode = token ? "error" : "offline";
+        error = true;
       }
     })
     .finally(renderBanner);
@@ -255,8 +310,7 @@ function runFlush() {
 // Persist shortly after the last change, so marking five countries is one write.
 let timer;
 store.subscribe(() => {
-  hasPendingEdit = true;
-  mode = token && mode !== "token-bad" ? "pending" : "offline";
+  pending = true;
   renderBanner();
   clearTimeout(timer);
   timer = setTimeout(runFlush, 1000);

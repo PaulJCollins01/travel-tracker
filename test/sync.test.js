@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { createSyncAdapter, readToken, saveToken, clearToken } from "../src/sync.js";
+import { createSyncAdapter, readToken, saveToken, clearToken, isTokenError } from "../src/sync.js";
+import { createGithubAdapter } from "../src/adapters/github.js";
 
 const okAdapter = () => ({
   load: vi.fn(async () => ({ doc: { version: 1, places: [] }, revision: "r1" })),
@@ -51,9 +52,14 @@ describe("createSyncAdapter", () => {
     remote.save = vi.fn(async () => { throw err; });
 
     const sync = createSyncAdapter({ local, remote });
-    await expect(sync.save({ version: 1, places: [] }, "r1")).rejects.toMatchObject({
-      name: "ConflictError",
-    });
+    // Identity, not shape: store.js's conflict-retry loop in store.js checks
+    // `err?.name !== "ConflictError"` against whatever this layer lets
+    // through. toMatchObject({ name }) would still pass if some future
+    // refactor rewrapped the error into a fresh object with the same name —
+    // and a rewrapped error breaks every two-device conflict merge while
+    // every test using toMatchObject stays green. Asserting the exact same
+    // reference makes that regression fail loudly here instead.
+    await expect(sync.save({ version: 1, places: [] }, "r1")).rejects.toBe(err);
   });
 
   it("does not swallow a bad/expired token as offline on load", async () => {
@@ -122,10 +128,15 @@ describe("createSyncAdapter — disableRemote escape hatch", () => {
   it("makes load() resolve from the local cache without touching remote, once called", async () => {
     const local = okAdapter();
     const remote = okAdapter();
-    remote.load = vi.fn(async () => { throw new Error("token rejected"); });
+    // Use github.js's real wording, not an ad-hoc stand-in: an unrealistic
+    // fixture like "token rejected" is exactly what let isTokenError()'s
+    // matcher drift out of sync with the adapter it's meant to recognize
+    // without any test catching it (see the coupling tests in the
+    // "isTokenError" describe block below).
+    remote.load = vi.fn(async () => { throw new Error("GitHub rejected the token. Check it hasn't expired."); });
 
     const sync = createSyncAdapter({ local, remote });
-    await expect(sync.load()).rejects.toThrow(/token/i);
+    await expect(sync.load()).rejects.toThrow(/rejected the token/i);
 
     sync.disableRemote();
     const { doc } = await sync.load();
@@ -163,5 +174,48 @@ describe("token storage", () => {
     expect(readToken(storage)).toBe("ghp_abc123");
     clearToken(storage);
     expect(readToken(storage)).toBeNull();
+  });
+});
+
+describe("isTokenError", () => {
+  // COUPLING TEST: nothing else pins the wording match between sync.js's
+  // isTokenError() and github.js's thrown message together. Without this,
+  // rewording github.js's error text would silently break bad-token
+  // detection — main.js would stop offering "Reconnect" on an actually-dead
+  // token — while every existing test stayed green. This drives the real
+  // adapter (src/adapters/github.js is unmodified) with a fake fetchFn
+  // returning 401 and asserts the error it actually throws is recognized.
+  it("recognizes the real error createGithubAdapter throws on a 401", async () => {
+    const fetchFn = vi.fn(async () => ({ ok: false, status: 401 }));
+    const adapter = createGithubAdapter({
+      owner: "o", repo: "r", path: "p.json", token: "ghp_test", fetchFn,
+    });
+
+    let thrown;
+    try {
+      await adapter.load();
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeDefined();
+    expect(isTokenError(thrown)).toBe(true);
+  });
+
+  // The Important bug: a captive portal / corporate proxy / hand-edited
+  // places.json can make a 200 response body fail JSON parsing. Both
+  // JSON.parse and Response#json() throw a SyntaxError whose message is
+  // exactly this shape ("Unexpected token '<' ... is not valid JSON") for a
+  // non-JSON (e.g. HTML login page) body — and the old `/token/i` matcher
+  // matched the word "token" inside "Unexpected token", misclassifying a
+  // parse failure as a rejected credential. main.js treats any token error
+  // as fatal: it calls disableRemote() and shows the reconnect dialog, and
+  // dismissing that dialog with Escape used to call clearToken() —
+  // deleting a perfectly valid token over what was really a transient
+  // network/proxy hiccup.
+  it("does NOT mistake a JSON parse SyntaxError for a rejected token", () => {
+    const err = new SyntaxError(
+      "Unexpected token '<', \"<!DOCTYPE \"... is not valid JSON"
+    );
+    expect(isTokenError(err)).toBe(false);
   });
 });

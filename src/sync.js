@@ -27,7 +27,19 @@ export function clearToken(storage = window.localStorage) {
 // limit failure is deliberately NOT matched here, since that's transient
 // like a network blip and should fall back to the local cache like any
 // other unreachable-remote case.
-export const isTokenError = (err) => /token/i.test(err?.message ?? "");
+//
+// The matcher must be narrow, not just "contains token": a bare /token/i
+// also matches `SyntaxError: Unexpected token '<', "<!DOCTYPE "... is not
+// valid JSON` — exactly what JSON.parse()/Response#json() throw when a
+// captive portal, corporate proxy, or a hand-edited places.json answers a
+// 200 with a non-JSON body. github.js checks `!res.ok` before ever parsing,
+// so that's reachable on an OK response — precisely the offline-ish
+// situation this check exists to tell apart from a truly dead token. main.js
+// treats a token error as fatal (disableRemote() + reconnect prompt, and
+// choosing to dismiss that prompt deletes the stored token), so a false
+// positive here destroys a perfectly valid credential. Match the actual
+// wording github.js throws, which no SyntaxError produces.
+export const isTokenError = (err) => /rejected the token/i.test(err?.message ?? "");
 
 /**
  * Local-first. Every write lands in localStorage before the network is
