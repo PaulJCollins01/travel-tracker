@@ -1,19 +1,46 @@
 const MAX_CONFLICT_RETRIES = 3;
 
+// Deterministic, key-order-independent serialisation used to break exact
+// timestamp ties. Plain JSON.stringify is symmetric in argument order but NOT
+// invariant to key insertion order, and Firestore (the migration target this
+// adapter boundary exists for) normalises map key order on write/read. Two
+// devices merging the exact same pair of logical records must agree on the
+// winner even if one of them read a record back with its keys reordered by
+// the transport - sorting keys recursively before comparing guarantees that.
+function canonicalStringify(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalStringify).join(",")}]`;
+  if (value && typeof value === "object") {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(value[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
 // `updatedAt` comes from each device's own clock, not a shared server clock.
 // A device with a badly wrong clock will therefore win conflicts it
 // shouldn't. This is an accepted limitation of last-write-wins, not a bug.
 function newer(a, b) {
   const ta = Date.parse(a.updatedAt);
   const tb = Date.parse(b.updatedAt);
-  if (ta !== tb) return ta > tb ? a : b;
-  // Equal timestamps: break the tie with a comparison that is deterministic
-  // and independent of argument order, so two devices merging the same pair
-  // of records always agree on the winner. Using `>=` over the local side
-  // here would make the winner depend on which side is "local", so two
-  // devices editing the same place in the same millisecond would each keep
-  // their own value and never converge (ping-pong forever).
-  return JSON.stringify(a) <= JSON.stringify(b) ? a : b;
+  const taValid = !Number.isNaN(ta);
+  const tbValid = !Number.isNaN(tb);
+  if (taValid && tbValid && ta !== tb) return ta > tb ? a : b;
+  // A missing or unparseable updatedAt (Date.parse -> NaN) must lose to any
+  // record with a valid one, never win by default. The naive `ta !== tb`
+  // check treats NaN as merely "not equal", and `ta > tb` is false for NaN on
+  // either side, so the `b` branch (always the remote, at both call sites)
+  // was taken unconditionally - letting a remote record with no updatedAt
+  // beat every local record, including a tombstone. Treating an invalid
+  // timestamp as the oldest possible value closes that hole.
+  if (taValid !== tbValid) return taValid ? a : b;
+  // Equal timestamps (or both invalid): break the tie with a comparison that
+  // is deterministic, independent of argument order, and independent of key
+  // insertion order, so two devices merging the same pair of records always
+  // agree on the winner. Using `>=` over the local side here would make the
+  // winner depend on which side is "local", so two devices editing the same
+  // place in the same millisecond would each keep their own value and never
+  // converge (ping-pong forever).
+  return canonicalStringify(a) <= canonicalStringify(b) ? a : b;
 }
 
 /**
@@ -56,6 +83,14 @@ export function createStore(adapter) {
   // every test and break the first time two devices actually collide.
 
   const load = async () => {
+    // If a flush() is in flight, wait for it to settle before reading and
+    // overwriting `revision`/`places`. Without this, a load() racing a save
+    // can clobber both fields out from under the running flush; it only
+    // recovers today because the resulting stale-revision save gets rejected
+    // by the adapter's revision precondition and retried as a conflict. That
+    // recovery depends on the adapter enforcing that precondition - waiting
+    // here removes the race instead of relying on it.
+    if (inFlightFlush) await inFlightFlush.catch(() => {});
     const { doc, revision: rev } = await adapter.load();
     if (dirty) {
       // Unsaved local edits are pending. Replacing `places` wholesale would
@@ -121,10 +156,19 @@ export function createStore(adapter) {
 
   const flush = () => {
     if (inFlightFlush) return inFlightFlush;
-    inFlightFlush = doFlush().finally(() => {
+    const promise = doFlush().finally(() => {
       inFlightFlush = null;
     });
-    return inFlightFlush;
+    inFlightFlush = promise;
+    // flush() is routinely detached and its returned promise dropped (e.g.
+    // `addEventListener("beforeunload", store.flush)`), so nothing ever
+    // observes a retry-exhausted ConflictError - which would otherwise
+    // surface as an unhandled promise rejection. Attaching a no-op catch
+    // here marks `promise` itself as handled regardless of what the caller
+    // does with the reference we return; a caller that DOES keep and
+    // await/catch the returned promise still sees the rejection normally.
+    promise.catch(() => {});
+    return promise;
   };
 
   return { load, getAll, get, setStatus, subscribe, flush };

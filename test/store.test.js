@@ -83,6 +83,54 @@ describe("mergePlaces", () => {
     expect(a).toEqual(aCopy);
     expect(b).toEqual(bCopy);
   });
+
+  // Regression for the Important finding: the tie-break used to compare
+  // JSON.stringify(a) <= JSON.stringify(b), which is symmetric in argument
+  // order but NOT invariant to key insertion order. Firestore (the planned
+  // migration target for the adapter this module sits behind) normalises map
+  // key order, so two devices merging the exact same pair of logical records
+  // could disagree on the winner purely because one of them read the record
+  // back through a transport that reordered its keys. A correct tie-break
+  // must depend only on content, never on how the transport serialised it.
+  it("breaks equal-timestamp ties independent of JSON key insertion order", () => {
+    const t = "2026-01-01T00:00:00Z";
+    const RA = { id: "country:ESP", level: "country", name: "Spain", status: "visited", updatedAt: t };
+    const RB = {
+      id: "country:ESP", level: "country", name: "Spain", updatedAt: t,
+      coords: [40.4, -3.7], status: "want",
+    };
+    const sortKeys = (obj) =>
+      Object.keys(obj).sort().reduce((acc, k) => ({ ...acc, [k]: obj[k] }), {});
+
+    const winnerRaw = mergePlaces([RA], [RB])[0].status;
+    // Simulate RB round-tripping through a transport (e.g. Firestore) that
+    // normalises map key order before this device reads it back. The
+    // logical record is unchanged, so the winner must be too.
+    const winnerAfterKeyNormalization = mergePlaces([RA], [sortKeys(RB)])[0].status;
+
+    expect(winnerAfterKeyNormalization).toBe(winnerRaw);
+  });
+
+  // Regression for the Important finding: `ta !== tb` is true when either
+  // timestamp is NaN (missing/unparseable updatedAt), and `ta > tb` is false
+  // in that case, so the `b` (always the remote, per both call sites) branch
+  // was taken unconditionally - a remote record with no updatedAt beat every
+  // local record, including a tombstone. That is exactly the resurrection
+  // tombstones exist to prevent.
+  it("does not let a remote record with a missing updatedAt beat a valid local tombstone", () => {
+    const merged = mergePlaces(
+      [place("country:ESP", null, "2026-01-05T00:00:00Z")],
+      [{ id: "country:ESP", level: "country", name: "Spain", status: "visited" }]
+    );
+    expect(merged).toHaveLength(1);
+    expect(merged[0].status).toBeNull();
+  });
+
+  it("is commutative when both sides have a missing or unparseable updatedAt", () => {
+    const a = { id: "country:ESP", level: "country", name: "Spain", status: "visited" };
+    const b = { id: "country:ESP", level: "country", name: "Spain", status: "want", updatedAt: "not-a-date" };
+    expect(mergePlaces([a], [b])).toEqual(mergePlaces([b], [a]));
+  });
 });
 
 const fakeAdapter = () => {
@@ -286,5 +334,101 @@ describe("createStore", () => {
     store.setStatus({ id: "country:PRT", level: "country", name: "Portugal" }, "visited");
 
     await expect(store.flush()).rejects.toBe(null);
+  });
+
+  // Regression: a plain startup load() (dirty === false) must REPLACE the
+  // in-memory places wholesale, not merge them with whatever was already
+  // there. An implementation that always merges (instead of branching on
+  // `dirty`) would keep this store's previous in-memory copy of ESP alive
+  // even after a fresh load() reports it gone, resurrecting stale state.
+  it("replaces places wholesale on a plain (non-dirty) load, rather than merging stale in-memory state", async () => {
+    const adapter = fakeAdapter();
+    adapter.load = vi
+      .fn()
+      .mockResolvedValueOnce({
+        doc: { version: 1, places: [place("country:ESP", "visited", "2026-01-01T00:00:00Z")] },
+        revision: "r0",
+      })
+      .mockResolvedValueOnce({
+        doc: { version: 1, places: [] },
+        revision: "r1",
+      });
+    const store = createStore(adapter);
+
+    await store.load();
+    expect(store.get("country:ESP").status).toBe("visited");
+
+    await store.load(); // not dirty -> must replace, not merge
+    expect(store.getAll()).toHaveLength(0);
+    expect(store.get("country:ESP")).toBeNull();
+  });
+
+  // Regression for the in-flight flush() guard: overlapping flush() calls
+  // must be deduped to the same promise (not race each other on `revision`),
+  // and an edit made while that shared flush is still in flight must still
+  // make it into a save rather than being silently dropped by the guard.
+  it("dedupes overlapping flush() calls to the same promise and still persists an edit made during them", async () => {
+    const adapter = fakeAdapter();
+    const realSave = adapter.save;
+    let releaseFirstSave;
+    let firstCall = true;
+    adapter.save = vi.fn((doc, revision) => {
+      if (firstCall) {
+        firstCall = false;
+        return new Promise((resolve) => {
+          releaseFirstSave = () => resolve(realSave(doc, revision));
+        });
+      }
+      return realSave(doc, revision);
+    });
+
+    const store = createStore(adapter);
+    await store.load();
+    store.setStatus({ id: "country:PRT", level: "country", name: "Portugal" }, "visited");
+
+    const p1 = store.flush();
+    const p2 = store.flush(); // overlapping call while the first save is in flight
+    expect(p2).toBe(p1);
+
+    store.setStatus({ id: "country:ESP", level: "country", name: "Spain" }, "want");
+
+    releaseFirstSave();
+    await p1;
+
+    const finalDoc = adapter.save.mock.calls[adapter.save.mock.calls.length - 1][0];
+    const ids = finalDoc.places.map((p) => p.id).sort();
+    expect(ids).toEqual(["country:ESP", "country:PRT"]);
+  });
+
+  // Regression: flush() used to call `this.getAll()` internally, which threw
+  // "Cannot read properties of undefined (reading 'getAll')" the moment it
+  // was invoked detached (e.g. `const { flush } = store; flush()`), but only
+  // on the conflict-retry path - so it passed every test that never hit a
+  // conflict and broke the first time two devices actually collided.
+  it("works when detached (no `this`), including through the conflict-retry path", async () => {
+    const adapter = fakeAdapter();
+    adapter.load = vi.fn(async () => ({
+      doc: { version: 1, places: [place("country:ESP", "want", "2026-01-09T00:00:00Z")] },
+      revision: "r9",
+    }));
+    let firstSave = true;
+    adapter.save = vi.fn(async () => {
+      if (firstSave) {
+        firstSave = false;
+        const err = new Error("conflict");
+        err.name = "ConflictError";
+        throw err;
+      }
+      return "r10";
+    });
+
+    const store = createStore(adapter);
+    await store.load();
+    store.setStatus({ id: "country:PRT", level: "country", name: "Portugal" }, "visited");
+
+    const { flush } = store; // detached
+    await flush(); // must not throw, including while hitting the conflict path
+
+    expect(adapter.save).toHaveBeenCalledTimes(2);
   });
 });
