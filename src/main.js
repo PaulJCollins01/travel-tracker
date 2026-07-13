@@ -1,6 +1,8 @@
 import { createStore } from "./store.js";
 import { createLocalAdapter } from "./adapters/local.js";
 import { createMap } from "./map.js";
+import { search } from "./search.js";
+import { escapeHtml } from "./dom.js";
 
 const syncStatus = document.getElementById("sync-status");
 
@@ -8,7 +10,10 @@ const store = createStore(createLocalAdapter());
 await store.load();
 
 // `map` is needed by the list view in Task 9 (fly-to), so keep it in scope.
-const { map, loadCountries } = createMap({ el: document.getElementById("map"), store });
+const { map, loadCountries, renderPins } = createMap({
+  el: document.getElementById("map"),
+  store,
+});
 try {
   await loadCountries();
 } catch (err) {
@@ -19,6 +24,52 @@ try {
   // interpolated data, so it doesn't need escapeHtml.
   syncStatus.textContent = "Map data failed to load — check your connection and reload.";
 }
+renderPins();
+
+// --- Place search (cities/attractions), backed by Nominatim ---------------
+//
+// Nominatim is a free, rate-limited public service: requests are debounced
+// (~300ms) and gated on a 3-character minimum so the app never fires one per
+// keystroke. A failed lookup (network error, 429, non-ok) resolves to an
+// empty result list via search()'s own try/catch — it never throws here, so
+// the map keeps working even when the geocoder is unreachable.
+const searchInput = document.getElementById("search-input");
+const searchLevel = document.getElementById("search-level");
+const searchResults = document.getElementById("search-results");
+
+let debounceTimer;
+searchInput.addEventListener("input", () => {
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(async () => {
+    const q = searchInput.value.trim();
+    if (q.length < 3) {
+      searchResults.hidden = true;
+      searchResults.innerHTML = "";
+      return;
+    }
+
+    const found = await search(q, { level: searchLevel.value });
+    searchResults.hidden = found.length === 0;
+    // r.label is straight from Nominatim's display_name — an arbitrary,
+    // attacker-influenceable string. escapeHtml() is mandatory here; this
+    // page will hold a GitHub token in localStorage (Task 11), so a missed
+    // escape here is a token-theft XSS, not a cosmetic bug.
+    searchResults.innerHTML = found
+      .map((r, i) => `<li data-i="${i}">${escapeHtml(r.label)}</li>`)
+      .join("");
+
+    searchResults.querySelectorAll("li").forEach((li) => {
+      li.addEventListener("click", () => {
+        const r = found[Number(li.dataset.i)];
+        // Default to "want"; the popup lets the user change it immediately.
+        store.setStatus({ id: r.id, level: r.level, name: r.name, coords: r.coords }, "want");
+        map.flyTo(r.coords, 10);
+        searchResults.hidden = true;
+        searchInput.value = "";
+      });
+    });
+  }, 300); // Nominatim's usage policy: don't fire on every keystroke
+});
 
 // Persist shortly after the last change, so marking five countries is one write.
 let timer;

@@ -13,6 +13,14 @@
       <div id="sync-status" class="sync-status" role="status"></div>
     </header>
     <main>
+      <div class="search">
+        <select id="search-level">
+          <option value="city">City</option>
+          <option value="attraction">Attraction</option>
+        </select>
+        <input id="search-input" type="search" placeholder="Search for a place…" />
+        <ul id="search-results" hidden></ul>
+      </div>
       <div id="map"></div>
       <div class="legend" aria-label="Map legend">
         <span><i style="background:#2a78d6"></i>Lived</span>

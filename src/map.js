@@ -166,5 +166,43 @@ export function createMap({ el, store }) {
   };
   store.subscribe(refresh);
 
-  return { map, loadCountries, refresh, openAreaPopup };
+  // Point places (cities, attractions) are re-rendered wholesale on every
+  // change. There are tens of these, not thousands, so simplicity beats
+  // diffing.
+  const pinLayer = L.layerGroup().addTo(map);
+
+  function renderPins() {
+    pinLayer.clearLayers();
+    for (const p of store.getAll()) {
+      if (!p.coords || p.status == null) continue; // tombstones and areas have no pin
+      const s = styleForStatus(p.status);
+      const marker = L.circleMarker(p.coords, {
+        ...s,
+        radius: 7, // >= 8px mark
+        weight: 2,
+        color: "#ffffff", // white ring separates the pin from busy tiles
+        fillOpacity: 1,
+      }).addTo(pinLayer);
+
+      marker.on("click", () => {
+        const popup = L.popup()
+          .setLatLng(p.coords)
+          .setContent(popupHtml(p, p.level))
+          .openOn(map);
+        popup.getElement().querySelectorAll("button").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            store.setStatus(
+              { id: p.id, level: p.level, name: p.name, coords: p.coords },
+              btn.dataset.status || null
+            );
+            map.closePopup();
+          });
+        });
+      });
+    }
+  }
+
+  store.subscribe(renderPins);
+
+  return { map, loadCountries, refresh, openAreaPopup, renderPins };
 }
