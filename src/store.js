@@ -67,8 +67,18 @@ export function createStore(adapter) {
   // while a save was in flight, rather than blindly marking itself clean.
   let editSeq = 0;
   // Guards against overlapping flush() calls (e.g. a debounce timer firing
-  // while a beforeunload flush is still in progress) racing on `revision`.
+  // while a beforeunload flush is still in progress) racing on `revision`,
+  // and lets load() wait for a save that's already underway (see below).
   let inFlightFlush = null;
+  // Lets flush() wait for a load() that's already underway, the mirror image
+  // of load() waiting on inFlightFlush above. Without this, a flush() that
+  // starts while a load() is mid-flight can save and clear `dirty` before
+  // that load()'s stale, pre-edit snapshot lands; the snapshot then sees
+  // dirty === false, takes the wholesale-replace branch, and overwrites the
+  // just-saved edit out of memory - already persisted, so not lost for good,
+  // but gone from the UI until the next load. Serialising in both directions
+  // closes that window instead of relying on self-healing.
+  let inFlightLoad = null;
   const listeners = new Set();
 
   const emit = () => listeners.forEach((fn) => fn());
@@ -82,15 +92,7 @@ export function createStore(adapter) {
   // invoked detached — and only on the conflict-retry path, so it would pass
   // every test and break the first time two devices actually collide.
 
-  const load = async () => {
-    // If a flush() is in flight, wait for it to settle before reading and
-    // overwriting `revision`/`places`. Without this, a load() racing a save
-    // can clobber both fields out from under the running flush; it only
-    // recovers today because the resulting stale-revision save gets rejected
-    // by the adapter's revision precondition and retried as a conflict. That
-    // recovery depends on the adapter enforcing that precondition - waiting
-    // here removes the race instead of relying on it.
-    if (inFlightFlush) await inFlightFlush.catch(() => {});
+  const doLoad = async () => {
     const { doc, revision: rev } = await adapter.load();
     if (dirty) {
       // Unsaved local edits are pending. Replacing `places` wholesale would
@@ -105,6 +107,24 @@ export function createStore(adapter) {
     }
     revision = rev;
     emit();
+  };
+
+  const load = async () => {
+    // If a flush() is in flight, wait for it to settle before reading and
+    // overwriting `revision`/`places`. Without this, a load() racing a save
+    // can clobber both fields out from under the running flush; it only
+    // recovers today because the resulting stale-revision save gets rejected
+    // by the adapter's revision precondition and retried as a conflict. That
+    // recovery depends on the adapter enforcing that precondition - waiting
+    // here removes the race instead of relying on it.
+    if (inFlightFlush) await inFlightFlush.catch(() => {});
+    if (inFlightLoad) return inFlightLoad;
+    const promise = doLoad().finally(() => {
+      inFlightLoad = null;
+    });
+    inFlightLoad = promise;
+    promise.catch(() => {});
+    return promise;
   };
 
   const getAll = () => [...places.values()];
@@ -156,7 +176,17 @@ export function createStore(adapter) {
 
   const flush = () => {
     if (inFlightFlush) return inFlightFlush;
-    const promise = doFlush().finally(() => {
+    // Mirror of the wait load() does on inFlightFlush: if a load() is
+    // already underway, let it land first so doFlush() saves against
+    // up-to-date `places`/`revision` instead of racing the snapshot load()
+    // is about to apply. Only deferred through a .then() when there's
+    // actually a load to wait for - calling doFlush() directly otherwise
+    // (rather than via Promise.resolve().then(doFlush)) keeps doFlush(),
+    // and therefore the first adapter.save() call, synchronous with this
+    // call to flush() in the common case, which tests rely on to grab the
+    // in-flight save promise before making further edits.
+    const runFlush = inFlightLoad ? inFlightLoad.catch(() => {}).then(doFlush) : doFlush();
+    const promise = runFlush.finally(() => {
       inFlightFlush = null;
     });
     inFlightFlush = promise;

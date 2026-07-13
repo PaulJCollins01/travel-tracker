@@ -363,6 +363,110 @@ describe("createStore", () => {
     expect(store.get("country:ESP")).toBeNull();
   });
 
+  // Regression for the Important finding: load() correctly MERGES instead of
+  // replacing wholesale when there's an unsaved local edit (`dirty`), which
+  // is what stops a refresh from destroying an edit the user just made. An
+  // implementation that reverted to always-replace would drop the unsaved
+  // Portugal edit here without any test noticing.
+  it("load() while dirty must MERGE, not drop the unsaved local edit", async () => {
+    const adapter = fakeAdapter();
+    // adapter.load() returns {ESP:"want"@2026-01-09}; save() -> "r10"
+    adapter.load = vi.fn(async () => ({
+      doc: {
+        version: 1,
+        places: [place("country:ESP", "want", "2026-01-09T00:00:00Z")],
+      },
+      revision: "r9",
+    }));
+    adapter.save = vi.fn(async () => "r10");
+
+    const store = createStore(adapter);
+    await store.load();
+    store.setStatus({ id: "country:PRT", level: "country", name: "Portugal" }, "visited"); // unsaved
+    await store.load();                                   // dirty -> must merge, not replace
+    expect(store.get("country:PRT")?.status).toBe("visited");
+    expect(store.get("country:ESP")?.status).toBe("want");
+    await store.flush();                                  // and it must still reach the adapter
+    expect(adapter.save.mock.calls.at(-1)[0].places.map((p) => p.id).sort())
+      .toEqual(["country:ESP", "country:PRT"]);
+  });
+
+  // Companion to the above: the other half of the load() contract. A
+  // NON-dirty load() must REPLACE wholesale, not merge - even in a case
+  // where merging would (correctly, given only its own two inputs) let the
+  // newer-timestamped in-memory record win. If load() merged unconditionally
+  // instead of branching on `dirty`, a place tombstoned server-side with an
+  // OLDER `updatedAt` than the stale in-memory copy (e.g. written by a
+  // clock-skewed device, or simply because this device's copy predates the
+  // tombstone) would be resurrected by the merge instead of the fresh,
+  // authoritative server doc winning outright.
+  it("load() while NOT dirty must REPLACE wholesale, even where a timestamp merge would resurrect a tombstone", async () => {
+    const adapter = fakeAdapter();
+    adapter.load = vi
+      .fn()
+      .mockResolvedValueOnce({
+        doc: { version: 1, places: [place("country:ESP", "visited", "2026-01-05T00:00:00Z")] },
+        revision: "r0",
+      })
+      .mockResolvedValueOnce({
+        doc: { version: 1, places: [place("country:ESP", null, "2026-01-01T00:00:00Z")] },
+        revision: "r1",
+      });
+    const store = createStore(adapter);
+
+    await store.load();
+    expect(store.get("country:ESP").status).toBe("visited");
+
+    await store.load(); // not dirty -> must replace, not merge
+    expect(store.get("country:ESP").status).toBeNull();
+  });
+
+  // Regression for the load()/flush() ordering gap: load() already waited
+  // for an in-flight flush(), but flush() did not wait for an in-flight
+  // load(). Sequence: a slow load() is in flight -> the user edits -> a
+  // flush() that doesn't wait saves the edit and clears `dirty` -> the
+  // load()'s stale, pre-edit snapshot then lands, sees `dirty === false`,
+  // and takes the wholesale-replace branch - wiping the just-persisted edit
+  // out of memory (still safe on the server, but gone from the UI until the
+  // next load). flush() must wait for the in-flight load() the same way
+  // load() waits for an in-flight flush(), so the load() instead sees
+  // `dirty === true` and merges.
+  it("a load() concurrent with an edit+flush() does not leave the store showing fewer places than were actually persisted", async () => {
+    const adapter = fakeAdapter();
+    const realLoad = adapter.load;
+    let releaseLoad;
+    adapter.load = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          releaseLoad = () => resolve(realLoad());
+        })
+    );
+
+    const store = createStore(adapter);
+    const loadPromise = store.load(); // load() is now in flight, awaiting release
+
+    store.setStatus({ id: "country:PRT", level: "country", name: "Portugal" }, "visited");
+    const flushPromise = store.flush(); // must wait for the in-flight load(), not race it
+
+    // Prove flush() is actually waiting rather than racing ahead: without the
+    // fix, adapter.save() would already have been called synchronously here.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(adapter.save).not.toHaveBeenCalled();
+
+    releaseLoad();
+    await Promise.all([loadPromise, flushPromise]);
+
+    expect(adapter.save).toHaveBeenCalled();
+    const savedIds = adapter.save.mock.calls.at(-1)[0].places.map((p) => p.id);
+    expect(savedIds).toContain("country:PRT");
+
+    // The store must still show the persisted edit, not fewer places than
+    // were actually saved - no post-save flicker back to the stale,
+    // pre-edit snapshot the in-flight load() had queued up.
+    expect(store.get("country:PRT")?.status).toBe("visited");
+  });
+
   // Regression for the in-flight flush() guard: overlapping flush() calls
   // must be deduped to the same promise (not race each other on `revision`),
   // and an edit made while that shared flush is still in flight must still
