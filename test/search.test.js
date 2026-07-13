@@ -30,6 +30,15 @@ describe("search", () => {
     expect(placeIdFor("attraction", "way", 42)).toBe("attraction:way:42");
   });
 
+  it("requests English results from Nominatim via accept-language", async () => {
+    const fetchFn = vi.fn(async () => ({ ok: true, json: async () => [nominatimResult] }));
+    await search("Tokyo", { fetchFn, level: "city" });
+
+    const [url] = fetchFn.mock.calls[0];
+    const params = new URL(url).searchParams;
+    expect(params.get("accept-language")).toBe("en");
+  });
+
   it("returns an empty list when fetchFn itself throws (network error)", async () => {
     const fetchFn = vi.fn(async () => {
       throw new TypeError("network error");

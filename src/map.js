@@ -31,13 +31,28 @@ function popupHtml(place, level) {
 
 export const countryIdOf = (f) => `country:${f.properties.adm0_a3}`;
 
+// Routes a point place (city/attraction) to the layer group matching its
+// level. Pulled out as its own pure function so the routing decision — the
+// one thing that's easy to get backwards when a marker vanishes into the
+// wrong overlay — is unit-testable without touching Leaflet at all.
+export function pointLayerFor(level, { cityLayer, attractionLayer }) {
+  return level === "attraction" ? attractionLayer : cityLayer;
+}
+
 export function createMap({ el, store, syncStatusEl }) {
   const map = L.map(el).setView([30, 0], 2);
 
-  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-    maxZoom: 19,
+  // CARTO Voyager renders labels in Latin/English script worldwide (verified:
+  // Tokyo/Nerima/Kawasaki, Moscow/Podolsk/Domodedovo appear in English rather
+  // than local script, unlike stock OSM tiles). CARTO's terms require
+  // crediting both OSM (source data) and CARTO (rendering) — both are kept
+  // below.
+  L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
+    subdomains: "abcd",
+    maxZoom: 20,
     attribution:
-      '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+      '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors ' +
+      '&copy; <a href="https://carto.com/attributions">CARTO</a>',
   }).addTo(map);
 
   // Shared by the country and region layers — they differ only in id and level,
@@ -160,10 +175,6 @@ export function createMap({ el, store, syncStatusEl }) {
     if (map.hasLayer(regionLayer)) loadVisibleRegions();
   });
 
-  L.control
-    .layers(null, { Countries: countryLayer, Regions: regionLayer }, { collapsed: false })
-    .addTo(map);
-
   async function loadCountries() {
     const res = await fetch("./data/countries.geojson");
     if (!res.ok) throw new Error(`countries.geojson: ${res.status}`);
@@ -240,21 +251,45 @@ export function createMap({ el, store, syncStatusEl }) {
 
   // Point places (cities, attractions) are re-rendered wholesale on every
   // change. There are tens of these, not thousands, so simplicity beats
-  // diffing.
-  const pinLayer = L.layerGroup().addTo(map);
+  // diffing. Cities and attractions are split into two separate layer
+  // groups so each can be toggled independently in the layers control;
+  // pointLayerFor() (above) is the one place that decides which group a
+  // given place's level belongs to.
+  const cityLayer = L.layerGroup().addTo(map);
+  const attractionLayer = L.layerGroup().addTo(map);
+
+  L.control
+    .layers(
+      null,
+      {
+        Countries: countryLayer,
+        Regions: regionLayer,
+        Cities: cityLayer,
+        Attractions: attractionLayer,
+      },
+      { collapsed: false }
+    )
+    .addTo(map);
 
   function renderPins() {
-    pinLayer.clearLayers();
+    // clearLayers() on both groups regardless of which is currently shown/
+    // hidden via the layers control — Leaflet layer groups track their
+    // members whether or not they're attached to the map, so a toggled-off
+    // overlay still gets cleared and rebuilt here, and toggling it back on
+    // shows the fresh set rather than a stale or duplicated one.
+    cityLayer.clearLayers();
+    attractionLayer.clearLayers();
     for (const p of store.getAll()) {
       if (!p.coords || p.status == null) continue; // tombstones and areas have no pin
       const s = styleForStatus(p.status);
+      const target = pointLayerFor(p.level, { cityLayer, attractionLayer });
       const marker = L.circleMarker(p.coords, {
         ...s,
         radius: 7, // >= 8px mark
         weight: 2,
         color: "#ffffff", // white ring separates the pin from busy tiles
         fillOpacity: 1,
-      }).addTo(pinLayer);
+      }).addTo(target);
 
       marker.on("click", () => {
         const popup = L.popup()
