@@ -1,5 +1,6 @@
 import { colorFor, statusesFor, statusLabel } from "./colors.js";
 import { escapeHtml } from "./dom.js";
+import { createRegionLoader, regionIdOf } from "./regions.js";
 
 const UNMARKED_STROKE = "#898781";
 
@@ -64,14 +65,105 @@ export function createMap({ el, store }) {
       ),
   }).addTo(map);
 
+  // Regions layer: off by default, populated lazily (see loadVisibleRegions
+  // below) rather than eagerly — fetching all 251 country region files up
+  // front would be a lot of unrequested traffic for detail most sessions
+  // never look at.
+  const regionLoader = createRegionLoader();
+  const regionLayer = L.geoJSON(null, {
+    style: (f) => styleForStatus(store.get(regionIdOf(f))?.status ?? null),
+    onEachFeature: (f, layer) =>
+      layer.on("click", (e) => {
+        // Regions are painted on top of their country's polygon as separate
+        // sibling <path> elements, so a click's native DOM target is only
+        // ever the topmost one — the region layer underneath the country
+        // never receives it regardless of this call. What stopPropagation
+        // *does* prevent is the same click also being resolved against the
+        // Map object itself: Leaflet's event dispatch walks the DOM
+        // ancestor chain from the click target up to the map container,
+        // firing on every registered target it passes (region layer, then
+        // the map), so without this a map-level "click" listener would
+        // still see it. Verified by reading vendor/leaflet.js's
+        // stopPropagation/_findEventTargets implementation, not in a
+        // browser — see task-7-report.md.
+        L.DomEvent.stopPropagation(e);
+        openAreaPopup(layer, regionIdOf(f), "region", f.properties.name);
+      }),
+  });
+
+  // Countries whose region file has already been fetched and added to
+  // regionLayer. Without this, re-triggering loadVisibleRegions() (e.g. on
+  // every moveend while panning around inside the same country) would call
+  // regionLayer.addData() again with the same cached FeatureCollection,
+  // adding duplicate overlapping layers each time.
+  const loadedRegionCountries = new Set();
+
+  // data/regions/index.json lists which of the 251 countries actually have
+  // a region file. Fetched once, lazily (only once Regions is switched on),
+  // so a country known to have no admin-1 data is skipped instead of
+  // spending a 404 round trip on it; createRegionLoader already tolerates a
+  // 404 gracefully, this just avoids requesting it in the first place.
+  let regionIndexPromise = null;
+  function loadRegionIndex() {
+    if (!regionIndexPromise) {
+      regionIndexPromise = fetch("./data/regions/index.json")
+        .then((res) => (res.ok ? res.json() : []))
+        .then((codes) => new Set(codes))
+        .catch(() => new Set());
+    }
+    return regionIndexPromise;
+  }
+
+  async function showRegionsFor(a3) {
+    if (loadedRegionCountries.has(a3)) return;
+    loadedRegionCountries.add(a3);
+    const fc = await regionLoader.load(a3);
+    if (fc) regionLayer.addData(fc);
+  }
+
+  // Trigger: whichever countries currently intersect the viewport, refreshed
+  // on moveend. This is the simplest rule that satisfies "load lazily,
+  // one country at a time" — it never fetches all 251 files, it re-checks
+  // as the user pans/zooms, and reuses Leaflet's own bounds math instead of
+  // pulling in a geometry library for viewport-vs-polygon intersection.
+  // Bounding-box intersection is coarser than the true polygon (a country
+  // that merely clips the viewport's corner still counts as "in view"), so
+  // this errs toward fetching a little more rather than occasionally
+  // fetching nothing for a visible sliver of a country.
+  async function loadVisibleRegions() {
+    const index = await loadRegionIndex();
+    const bounds = map.getBounds();
+    const wanted = [];
+    countryLayer.eachLayer((layer) => {
+      const a3 = layer.feature?.properties?.adm0_a3;
+      if (!a3 || loadedRegionCountries.has(a3)) return;
+      if (index.size > 0 && !index.has(a3)) return;
+      if (layer.getBounds().intersects(bounds)) wanted.push(a3);
+    });
+    await Promise.all(wanted.map(showRegionsFor));
+  }
+
+  map.on("overlayadd", (e) => {
+    if (e.layer === regionLayer) loadVisibleRegions();
+  });
+  map.on("moveend", () => {
+    if (map.hasLayer(regionLayer)) loadVisibleRegions();
+  });
+
+  L.control
+    .layers(null, { Countries: countryLayer, Regions: regionLayer }, { collapsed: false })
+    .addTo(map);
+
   async function loadCountries() {
     const res = await fetch("./data/countries.geojson");
     if (!res.ok) throw new Error(`countries.geojson: ${res.status}`);
     countryLayer.addData(await res.json());
   }
 
-  const refresh = () =>
+  const refresh = () => {
     countryLayer.setStyle((f) => styleForStatus(store.get(countryIdOf(f))?.status ?? null));
+    regionLayer.setStyle((f) => styleForStatus(store.get(regionIdOf(f))?.status ?? null));
+  };
   store.subscribe(refresh);
 
   return { map, loadCountries, refresh, openAreaPopup };
