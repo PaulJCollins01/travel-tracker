@@ -4,30 +4,55 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Travel Tracker</title>
-
-    <link
-      rel="stylesheet"
-      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
-      crossorigin=""
-    />
+    <link rel="stylesheet" href="./vendor/leaflet.css" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <header class="app-header">
       <h1>Travel Tracker</h1>
-      <p id="status" class="status">Loading map&hellip;</p>
+      <div id="sync-status" class="sync-status" role="status"></div>
     </header>
-
     <main>
+      <div class="search">
+        <select id="search-level">
+          <option value="city">City</option>
+          <option value="attraction">Attraction</option>
+        </select>
+        <input id="search-input" type="search" placeholder="Search for a place…" />
+        <ul id="search-results" hidden></ul>
+      </div>
       <div id="map"></div>
+      <div class="legend" aria-label="Map legend">
+        <span><i style="background:#2a78d6"></i>Lived</span>
+        <span><i style="background:#1baf7a"></i>Visited</span>
+        <span><i style="background:#eda100"></i>Want to go</span>
+        <span><i class="unmarked"></i>Unmarked</span>
+      </div>
+      <aside id="list-panel" aria-label="Your marked places"></aside>
     </main>
-
-    <script
-      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
-      crossorigin=""
-    ></script>
-    <script src="./app.js"></script>
+    <dialog id="token-dialog">
+      <form method="dialog">
+        <h2>Connect sync</h2>
+        <p>
+          Paste a GitHub fine-grained token with <strong>Contents: read &amp; write</strong>
+          scoped to the <code>travel-tracker-data</code> repository only. The token is
+          stored in this browser's local storage and sent only to
+          <code>api.github.com</code> — never anywhere else, never logged.
+        </p>
+        <input
+          id="token-input"
+          type="password"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="github_pat_…"
+        />
+        <menu>
+          <button id="token-cancel" value="cancel">Work offline</button>
+          <button id="token-save" value="save">Save</button>
+        </menu>
+      </form>
+    </dialog>
+    <script src="./vendor/leaflet.js"></script>
+    <script type="module" src="./src/main.js"></script>
   </body>
 </html>
