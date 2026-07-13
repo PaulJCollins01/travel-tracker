@@ -4,30 +4,19 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Travel Tracker</title>
-
-    <link
-      rel="stylesheet"
-      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
-      crossorigin=""
-    />
+    <link rel="stylesheet" href="./vendor/leaflet.css" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <header class="app-header">
       <h1>Travel Tracker</h1>
-      <p id="status" class="status">Loading map&hellip;</p>
+      <div id="sync-status" class="sync-status" role="status"></div>
     </header>
-
     <main>
       <div id="map"></div>
+      <aside id="list-panel"></aside>
     </main>
-
-    <script
-      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
-      crossorigin=""
-    ></script>
-    <script src="./app.js"></script>
+    <script src="./vendor/leaflet.js"></script>
+    <script type="module" src="./src/main.js"></script>
   </body>
 </html>
