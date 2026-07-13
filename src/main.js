@@ -1,8 +1,8 @@
 import { createStore } from "./store.js";
 import { createLocalAdapter } from "./adapters/local.js";
 import { createGithubAdapter } from "./adapters/github.js";
-import { createSyncAdapter, readToken, saveToken, clearToken, isTokenError } from "./sync.js";
-import { bannerState } from "./banner.js";
+import { createSyncAdapter, readToken, saveToken, clearToken } from "./sync.js";
+import { createSyncController } from "./sync-controller.js";
 import { createMap } from "./map.js";
 import { createList } from "./list.js";
 import { search } from "./search.js";
@@ -32,47 +32,25 @@ const store = createStore(adapter);
 //
 // Never claim data is synced when it isn't: under-claiming ("working
 // offline") is fine, over-claiming ("synced") when a write actually failed
-// is the one thing this banner must never do. The actual state machine
-// lives in ./banner.js as a pure, unit-tested function — this file only
-// keeps the handful of flags that feed it and calls it before every render.
+// is the one thing this banner must never do.
 //
-//   remoteDead      — latched true once a saved token is rejected by GitHub
-//                      this session (never reset back to false: the only way
-//                      out is reconnecting, which reloads the page). THIS is
-//                      the fix for the Critical over-claim bug: it used to be
-//                      folded into the same variable that drove rendering,
-//                      and a single subsequent edit silently erased the latch
-//                      (see git history / banner.js's doc comment for the
-//                      full mechanism). Keeping it in its own variable that
-//                      only ever goes false -> true makes that unreachable.
-//   pending         — there's a local edit not yet flushed to the remote.
-//   syncing         — a flush to the remote is currently in flight.
-//   error           — the last flush attempt failed for a reason other than
-//                      a bad token (offline, rate-limited, conflict retries
-//                      exhausted); cleared the next time a flush succeeds.
-//   lastLoadSource  — "remote" | "local" | null: where the data currently in
-//                      memory last genuinely came from. Only ever set to
-//                      "remote" by a load or flush that actually reached
-//                      GitHub — never by one that short-circuited locally
-//                      because remoteDead is true — so bannerState() can
-//                      never be tricked into rendering "synced" off a write
-//                      that never left the browser.
-let remoteDead = false;
-let pending = false;
-let syncing = false;
-let error = false;
-let lastLoadSource = null;
+// The actual state machine — the flags that feed bannerState() (./banner.js,
+// a pure, unit-tested function) and every load/flush/retry that mutates
+// them — lives in ./sync-controller.js, not here. Three separate Critical
+// over-claim bugs hid in this wiring when it lived inline in main.js as
+// module-level `let`s: main.js runs DOM side effects at import time (reading
+// localStorage, opening <dialog>s), which makes it unimportable from a test,
+// so the wiring itself never got exercised the way bannerState() did. This
+// file now only grabs elements, hands the controller its dependencies, and
+// paints whatever `onState` calls back with.
+const controller = createSyncController({
+  store,
+  adapter,
+  hasToken: Boolean(token),
+  onState: renderBanner,
+});
 
-function renderBanner() {
-  const { state, message } = bannerState({
-    hasToken: Boolean(token),
-    remoteDead,
-    pending,
-    syncing,
-    lastLoadSource,
-    error,
-  });
-
+function renderBanner({ state, message }) {
   syncStatus.innerHTML = "";
   syncStatus.classList.toggle("is-error", state === "token-bad" || state === "error");
 
@@ -123,58 +101,14 @@ tokenDialog.addEventListener("close", () => {
   location.reload();
 });
 
-renderBanner();
+renderBanner(controller.getState());
 
 // --- Initial load --------------------------------------------------------
-async function initialLoad() {
-  try {
-    await store.load();
-    // A resolved load() isn't necessarily a *remote* success: the sync
-    // adapter's local-fallback branch (remote unreachable, but not a bad
-    // token) resolves too, using the cached copy — getLastLoadSource() is
-    // the only way to tell those apart and avoid over-claiming "synced".
-    lastLoadSource = token ? adapter.getLastLoadSource?.() ?? null : null;
-    // CRITICAL FIX (part 2): load() may have just merged in an offline edit
-    // the remote didn't have and failed to push it back (a network blip
-    // right after reconnecting, a conflict, ...) — needsFlush() is how the
-    // sync adapter reports that. Treat it exactly like an unflushed edit so
-    // the banner never claims "synced" for data that hasn't actually
-    // reached GitHub yet, and so the `online` retry below (and any future
-    // edit) knows there's still something to push.
-    if (token && adapter.needsFlush?.()) {
-      pending = true;
-    }
-  } catch (err) {
-    if (token && isTokenError(err)) {
-      // A bad/expired token must never be silently treated as "offline" —
-      // but store.js only populates its in-memory places from a *successful*
-      // load(). Left alone, the store's places would stay empty for the rest
-      // of this session, and the next edit's local-first save() would
-      // overwrite the local cache with just that one new place, destroying
-      // every previously-synced place still sitting in it. disableRemote()
-      // switches the adapter to local-only so the retry below populates the
-      // store from the intact local cache instead, and neither load() nor
-      // save() hits the dead token again this session.
-      adapter.disableRemote();
-      remoteDead = true; // latched: see the doc comment above this file's flags
-      try {
-        await store.load();
-      } catch (localErr) {
-        console.error(localErr);
-      }
-    } else {
-      // Anything else (e.g. the local cache itself failing to read, which
-      // local.js is designed never to do) — don't crash the app over it.
-      // Leave lastLoadSource as-is (null on first load) rather than forcing
-      // an "offline" claim that would be wrong when a token IS configured;
-      // bannerState() renders that as "remote-down", which is honest: it
-      // isn't confirmed synced, whatever went wrong here.
-      console.error(err);
-    }
-  }
-  renderBanner();
-}
-await initialLoad();
+// All of the load/merge/token-error/needsFlush handling that used to live
+// here as a hand-rolled try/catch now lives in controller.init() — see
+// src/sync-controller.js's doc comment and test/sync-controller.test.js for
+// the behaviour and the Critical-bug regression tests that pin it.
+await controller.init();
 
 const { map, loadCountries, renderPins, flyToPlace } = createMap({
   el: document.getElementById("map"),
@@ -260,75 +194,17 @@ searchInput.addEventListener("input", () => {
 
 // --- Flushing edits, wrapped to keep the banner honest --------------------
 //
-// Every flush() call in this file goes through this wrapper so the banner
-// always reflects reality: "syncing" while the write to GitHub is actually
-// in flight, "synced" only once it has genuinely succeeded, and an explicit
-// non-"synced" state whenever it hasn't — never optimistically claiming
-// success before the remote call resolves.
-//
-// `pending` (declared with the other banner flags above) shadows store.js's
-// internal `dirty` flag (which isn't exposed). It matters because
-// store.flush() silently no-ops and resolves immediately when nothing is
-// dirty — flushPending() below calls flush() unconditionally on every
-// visibilitychange/pagehide, so without this guard a spurious call with
-// nothing to save would resolve "successfully" and this wrapper would flip
-// the banner to "Synced to GitHub" despite no write ever reaching the remote.
-function runFlush() {
-  if (!pending) return Promise.resolve();
-  pending = false;
-  // Only claim to be syncing if the remote is actually going to be tried.
-  // Once remoteDead is latched, store.flush() still runs (it must — the
-  // local-first save() inside the sync adapter writes to localStorage
-  // regardless, so an edit made after the remote died is never lost), but
-  // that call short-circuits to a local-only write without ever touching
-  // GitHub. Leaving `syncing` false here is belt-and-suspenders: bannerState()
-  // already renders "token-bad" ahead of "syncing" whenever remoteDead is
-  // true, so this can't leak into the UI either way, but it keeps the flags
-  // honest for their own sake.
-  if (token && !remoteDead) syncing = true;
-  return store
-    .flush()
-    .then(() => {
-      syncing = false;
-      // Only a flush that could have actually reached the remote (token
-      // present, remote not disabled) may claim the data is now synced.
-      // This is the other half of the Critical fix: a save that resolved
-      // because it short-circuited locally (remoteDead) must never set
-      // lastLoadSource to "remote" — even though, today, bannerState()'s
-      // own remoteDead check would already block "synced" from rendering,
-      // this keeps the underlying state truthful rather than relying
-      // solely on that ordering.
-      if (token && !remoteDead) {
-        lastLoadSource = "remote";
-        error = false;
-      }
-    })
-    .catch((err) => {
-      console.error(err); // safe: adapters' error messages never include the token itself
-      pending = true; // the edit is still unflushed; keep saying so honestly
-      syncing = false;
-      if (token && isTokenError(err)) {
-        adapter.disableRemote();
-        remoteDead = true; // latched: see the doc comment above this file's flags
-      } else {
-        error = true;
-      }
-    })
-    .finally(renderBanner);
-}
-
-// Persist shortly after the last change, so marking five countries is one write.
-let timer;
-store.subscribe(() => {
-  pending = true;
-  renderBanner();
-  clearTimeout(timer);
-  timer = setTimeout(runFlush, 1000);
-});
+// All of the "syncing while in flight, synced only once it genuinely
+// succeeded, retry a failed push-back instead of stranding it" logic that
+// used to live here now lives in the controller (see src/sync-controller.js
+// and its tests). This file just wires the DOM/browser events that should
+// trigger it — persist shortly after the last change, so marking five
+// countries is one write.
+store.subscribe(() => controller.onEdit());
 
 // The debounce above trades write volume for a window where a change is on
 // screen but not yet persisted. If the tab closes (or, on a phone, the OS
-// kills a backgrounded page) inside that window, the timer above never
+// kills a backgrounded page) inside that window, the debounce timer never
 // fires and the edit is lost even though the user saw it "saved". Flush
 // immediately once the page is being hidden/unloaded, closing that window.
 //
@@ -338,48 +214,19 @@ store.subscribe(() => {
 // `flush()` is async and its network leg cannot be reliably awaited during
 // teardown, but the localStorage write inside the adapter happens
 // synchronously before the first `await`, so it lands regardless — the
-// local-first guarantee this store was built for. Any rejection (e.g. the
-// network leg failing) is caught inside runFlush() so it doesn't surface as
-// an unhandled promise rejection; flush() already no-ops when nothing is
-// dirty, so this is safe to call unconditionally.
-const flushPending = () => {
-  clearTimeout(timer);
-  runFlush();
-};
+// local-first guarantee this store was built for. controller.flush() already
+// no-ops when nothing is pending, so it's safe to call unconditionally.
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") flushPending();
+  if (document.visibilityState === "hidden") controller.flush();
 });
-window.addEventListener("pagehide", flushPending);
+window.addEventListener("pagehide", () => controller.flush());
 
-// MINOR FIX: previously a flush only ever fired from the 1s post-edit
-// debounce or the visibilitychange/pagehide handlers above — there was no
-// retry on reconnect, so an edit that failed to flush while offline (or
-// while the remote was briefly unreachable) sat unflushed until the user
-// happened to make another edit. `flushPending()` already no-ops when
-// nothing is pending, so it's safe to call unconditionally here too.
-//
-// This also retries a load()-time merge that couldn't push itself back to
-// GitHub (see needsFlush() above): that case never sets store.js's internal
-// `dirty` flag (only setStatus() does), so store.flush() alone can't retry
-// it — calling adapter.load() directly re-reads the (already-merged) local
-// cache, re-merges against a fresh remote read, and re-attempts the push.
-window.addEventListener("online", () => {
-  flushPending();
-  if (token && adapter.needsFlush?.()) {
-    adapter
-      .load()
-      .then(() => {
-        lastLoadSource = adapter.getLastLoadSource?.() ?? lastLoadSource;
-        pending = Boolean(adapter.needsFlush?.());
-      })
-      .catch((err) => {
-        if (isTokenError(err)) {
-          adapter.disableRemote();
-          remoteDead = true; // latched: see the doc comment above this file's flags
-        } else {
-          console.error(err); // safe: adapters' error messages never include the token itself
-        }
-      })
-      .finally(renderBanner);
-  }
-});
+// A flush only ever fires from the 1s post-edit debounce or the
+// visibilitychange/pagehide handlers above — there was no retry on
+// reconnect, so an edit that failed to flush while offline (or while the
+// remote was briefly unreachable) used to sit unflushed until the user
+// happened to make another edit. controller.retry() covers that (and is
+// itself just one of several ways the controller's own bounded backoff
+// timer can also trigger a retry, for failures that have nothing to do with
+// this `online` event at all — see sync-controller.js).
+window.addEventListener("online", () => controller.retry());

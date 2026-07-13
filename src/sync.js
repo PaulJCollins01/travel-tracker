@@ -160,7 +160,19 @@ export function createSyncAdapter({ local, remote }) {
     async save(doc, revision) {
       await local.save(doc, null); // cache first — never lose the edit
       if (remoteDisabled) return null;
-      return remote.save(doc, revision); // may throw ConflictError; store retries
+      // May throw (including ConflictError, which store.js retries) — in
+      // which case pendingMergeFlush is deliberately left untouched below.
+      const newRevision = await remote.save(doc, revision);
+      // MINOR FIX: a successful save() here genuinely pushes whatever is
+      // currently in memory — which, after a load()-time merge, includes
+      // that merged edit — to GitHub. Previously only a later load() ever
+      // cleared pendingMergeFlush, so needsFlush() kept reporting an edit as
+      // unflushed for the rest of the session even after a plain user edit's
+      // flush had already, genuinely, landed it. Clearing it here, only on a
+      // save that actually reached the remote, is what makes needsFlush()
+      // (and therefore the banner) stop over-claiming "still unflushed".
+      pendingMergeFlush = false;
+      return newRevision;
     },
 
     // Escape hatch, not part of the Adapter contract: store.js only ever
