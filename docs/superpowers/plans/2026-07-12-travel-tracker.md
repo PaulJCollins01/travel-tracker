@@ -21,6 +21,7 @@
 - **Clearing a place writes `status: null`, never deletes the record.** Deleting causes resurrection on merge.
 - **Every status change sets `updatedAt`** (ISO 8601 UTC). Merge is last-write-wins per place ID, compared on `updatedAt`.
 - The GitHub token is a fine-grained PAT scoped to *Contents: read & write* on the data repo only. It is never logged, never committed, never sent anywhere but `api.github.com`.
+- **Never interpolate a place name into HTML.** Place names come from Nominatim — i.e. from strangers on the internet — and this page holds a token in `localStorage`, so an XSS is a token theft. Every name reaching the DOM goes through `escapeHtml()` (`src/dom.js`) or is set with `textContent`. This is not optional and applies to `popupHtml`, the list rows, and the search results.
 
 ---
 
@@ -154,10 +155,10 @@ GitHub token, so it must not execute third-party scripts."
 
 ---
 
-## Task 2: `colors.js` — statuses, levels, palette
+## Task 2: `colors.js` and `dom.js` — palette and HTML escaping
 
 **Files:**
-- Create: `src/colors.js`, `test/colors.test.js`
+- Create: `src/colors.js`, `test/colors.test.js`, `src/dom.js`, `test/dom.test.js`
 
 **Interfaces:**
 - Consumes: nothing.
@@ -167,6 +168,75 @@ GitHub token, so it must not execute third-party scripts."
   - `statusesFor(level: string): string[]`
   - `colorFor(status: string|null): string|null`
   - `statusLabel(status: string|null): string`
+  - `escapeHtml(s: string): string` (from `src/dom.js`)
+
+### Part A — `src/dom.js`
+
+Place names come from Nominatim and land in `innerHTML`. Because this page keeps
+a GitHub token in `localStorage`, an XSS here is a token theft, not a prank.
+
+- [ ] **Step A1: Write the failing test**
+
+`test/dom.test.js`:
+```js
+import { describe, it, expect } from "vitest";
+import { escapeHtml } from "../src/dom.js";
+
+describe("escapeHtml", () => {
+  it("neutralises a script tag hidden in a place name", () => {
+    expect(escapeHtml(`<img src=x onerror="steal(localStorage)">`))
+      .toBe("&lt;img src=x onerror=&quot;steal(localStorage)&quot;&gt;");
+  });
+
+  it("escapes every dangerous character", () => {
+    expect(escapeHtml(`&<>"'`)).toBe("&amp;&lt;&gt;&quot;&#39;");
+  });
+
+  it("leaves ordinary place names untouched", () => {
+    expect(escapeHtml("Belém Tower")).toBe("Belém Tower");
+    expect(escapeHtml("Saint-Étienne")).toBe("Saint-Étienne");
+  });
+
+  it("handles non-strings without throwing", () => {
+    expect(escapeHtml(null)).toBe("");
+    expect(escapeHtml(undefined)).toBe("");
+  });
+});
+```
+
+- [ ] **Step A2: Run to verify it fails**
+
+Run: `npx vitest run test/dom.test.js`
+Expected: FAIL — cannot resolve `../src/dom.js`.
+
+- [ ] **Step A3: Implement `src/dom.js`**
+
+```js
+const ENTITIES = {
+  "&": "&amp;",
+  "<": "&lt;",
+  ">": "&gt;",
+  '"': "&quot;",
+  "'": "&#39;",
+};
+
+/**
+ * Place names come from Nominatim — arbitrary strings from the internet — and
+ * this page holds a GitHub token in localStorage. Any name that reaches innerHTML
+ * MUST come through here.
+ */
+export function escapeHtml(value) {
+  if (value == null) return "";
+  return String(value).replace(/[&<>"']/g, (c) => ENTITIES[c]);
+}
+```
+
+- [ ] **Step A4: Run to verify it passes**
+
+Run: `npx vitest run test/dom.test.js`
+Expected: PASS, 4 tests.
+
+### Part B — `src/colors.js`
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -821,6 +891,7 @@ Expected: FAIL — cannot resolve `../src/map.js`.
 
 ```js
 import { colorFor, statusesFor, statusLabel } from "./colors.js";
+import { escapeHtml } from "./dom.js";
 
 const UNMARKED_STROKE = "#898781";
 
@@ -838,9 +909,10 @@ function popupHtml(place, level) {
   const buttons = statusesFor(level)
     .map((s) => `<button data-status="${s}">${statusLabel(s)}</button>`)
     .join("");
+  // escapeHtml is mandatory: place.name may come from Nominatim.
   return `
     <div class="popup">
-      <strong>${place.name}</strong>
+      <strong>${escapeHtml(place.name)}</strong>
       <div class="popup-status">${statusLabel(place.status ?? null)}</div>
       <div class="popup-actions">${buttons}
         <button data-status="" class="clear">Clear</button>
@@ -1246,8 +1318,9 @@ input.addEventListener("input", () => {
 
     const found = await search(q, { level: levelSel.value });
     results.hidden = found.length === 0;
+    // r.label is straight from Nominatim — escape it.
     results.innerHTML = found
-      .map((r, i) => `<li data-i="${i}">${r.label}</li>`)
+      .map((r, i) => `<li data-i="${i}">${escapeHtml(r.label)}</li>`)
       .join("");
 
     results.querySelectorAll("li").forEach((li) => {
@@ -1345,6 +1418,7 @@ Expected: FAIL.
 `src/list.js`:
 ```js
 import { statusLabel, colorFor, LEVELS } from "./colors.js";
+import { escapeHtml } from "./dom.js";
 
 export function filterPlaces(places, { level, status, query } = {}) {
   const q = (query ?? "").trim().toLowerCase();
@@ -1366,23 +1440,25 @@ export function createList({ el, store, onSelect }) {
       items: matches.filter((p) => p.level === level),
     })).filter((g) => g.items.length > 0);
 
+    // Every interpolated value is either escaped or drawn from a fixed vocabulary
+    // (colorFor/statusLabel return constants). Names and ids are attacker-shaped.
     el.innerHTML = `
       <div class="list-filters">
-        <input id="list-q" type="search" placeholder="Search your places…" value="${filters.query}" />
+        <input id="list-q" type="search" placeholder="Search your places…" value="${escapeHtml(filters.query)}" />
       </div>
       <div class="list-count">${matches.length} place${matches.length === 1 ? "" : "s"}</div>
       ${groups
         .map(
           (g) => `
         <section>
-          <h2>${g.level}s</h2>
+          <h2>${escapeHtml(g.level)}s</h2>
           <ul>
             ${g.items
               .map(
                 (p) => `
-              <li data-id="${p.id}">
+              <li data-id="${escapeHtml(p.id)}">
                 <i class="dot" style="background:${colorFor(p.status)}"></i>
-                <span class="name">${p.name}</span>
+                <span class="name">${escapeHtml(p.name)}</span>
                 <span class="status">${statusLabel(p.status)}</span>
               </li>`
               )
@@ -1807,6 +1883,14 @@ Expected: PASS, all tests.
 
 Run: `grep -rn "unpkg\|cdn\|jsdelivr" index.html src/ || echo "clean — no third-party scripts"`
 Expected: `clean`. The page holds a token; this must stay true.
+
+- [ ] **Step 2b: Confirm every name reaching innerHTML is escaped**
+
+Run:
+```bash
+grep -rn 'innerHTML\|setContent' src/ | grep -v 'escapeHtml' || echo "clean — no unescaped interpolation"
+```
+Expected: only lines that pass through `escapeHtml` (or `popupHtml`, which escapes internally). An unescaped place name is a token theft on this page, not a cosmetic bug.
 
 - [ ] **Step 3: Confirm no token is committed**
 
