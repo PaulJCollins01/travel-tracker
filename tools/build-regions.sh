@@ -38,6 +38,9 @@ jq -c '[.features[]|{
 
 jq -r '[.[].properties.adm0_a3]|unique|.[]' "$TMP/trimmed.json" > "$TMP/codes.txt"
 
+# Clear stale region files before regenerating
+rm -f "$OUT/regions"/*.geojson
+
 while read -r a3; do
   jq -c --arg a "$a3" '{type:"FeatureCollection",features:[.[]|select(.properties.adm0_a3==$a)]}' \
     "$TMP/trimmed.json" > "$OUT/regions/$a3.geojson"
@@ -46,6 +49,36 @@ done < "$TMP/codes.txt"
 # Which countries actually have region data, so the UI can say so.
 jq -r -s '.[0]|[.[].properties.adm0_a3]|unique' "$TMP/trimmed.json" > "$OUT/regions/index.json"
 
-echo "Countries: $(jq '.features|length' "$OUT/countries.geojson")"
-echo "Region files: $(ls -1 "$OUT/regions"/*.geojson | wc -l | tr -d ' ')"
+# Validate data integrity before declaring success
+COUNTRY_COUNT=$(jq '.features|length' "$OUT/countries.geojson")
+if (( COUNTRY_COUNT < 200 )); then
+  echo "ERROR: countries.geojson has only $COUNTRY_COUNT features (expected >200). Upstream data may be corrupt." >&2
+  exit 1
+fi
+
+if jq -e '.features[]|select(.properties.adm0_a3==null or .properties.name==null)' "$OUT/countries.geojson" | grep -q .; then
+  echo "ERROR: countries.geojson contains null adm0_a3 or null name. Natural Earth property names may have changed; data mapping is broken." >&2
+  exit 1
+fi
+
+REGION_FILE_COUNT=$(ls -1 "$OUT/regions"/*.geojson 2>/dev/null | wc -l | tr -d ' ')
+if (( REGION_FILE_COUNT < 200 )); then
+  echo "ERROR: Only $REGION_FILE_COUNT region files generated (expected >200). Data split failed or all regions have null adm0_a3; check for upstream schema changes." >&2
+  exit 1
+fi
+
+TOTAL_REGIONS=$(jq -s '[.[].features[]|length]|add' "$OUT/regions"/*.geojson)
+if (( TOTAL_REGIONS < 4000 )); then
+  echo "ERROR: Only $TOTAL_REGIONS total region features across all files (expected >4000). Data may be incomplete or corrupted." >&2
+  exit 1
+fi
+
+if ! jq -s '[.[].features[].properties.ne_id]|length==((unique|length))' "$OUT/regions"/*.geojson | grep -q true; then
+  echo "ERROR: ne_id is not unique across all region files. The ID scheme is broken and saved data cannot be reliably keyed." >&2
+  exit 1
+fi
+
+echo "Countries: $COUNTRY_COUNT"
+echo "Region files: $REGION_FILE_COUNT"
+echo "Total region features: $TOTAL_REGIONS"
 echo "Done."
