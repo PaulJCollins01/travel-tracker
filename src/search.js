@@ -16,7 +16,15 @@ export function placeIdFor(level, osmType, osmId) {
  * src/main.js and src/map.js's popupHtml()).
  */
 export async function search(query, { fetchFn = fetch, level = "city", limit = 8 } = {}) {
-  const params = new URLSearchParams({ q: query, format: "json", limit: String(limit) });
+  // accept-language=en: without it Nominatim returns names in the local
+  // script/language (e.g. Tokyo as 東京, Moscow as Москва), which is exactly
+  // the leak this app is fixing everywhere else (tiles, region/country data).
+  const params = new URLSearchParams({
+    q: query,
+    format: "json",
+    limit: String(limit),
+    "accept-language": "en",
+  });
   let res;
   try {
     res = await fetchFn(`${ENDPOINT}?${params}`);

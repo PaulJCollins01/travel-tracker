@@ -19,9 +19,12 @@ echo "Fetching countries (50m)…"
 curl -fsSL "$BASE/ne_50m_admin_0_countries.geojson" -o "$TMP/countries.geojson"
 
 echo "Trimming countries…"
+# Prefer NAME_EN (English) over NAME (local); all 242 countries have NAME_EN
+# and it is even better English in some cases ("Marshall Is." -> "Marshall
+# Islands"). Fall back to NAME only if NAME_EN is somehow absent/empty.
 jq -c '{type:"FeatureCollection",features:[.features[]|{
   type:"Feature",
-  properties:{adm0_a3:.properties.ADM0_A3, name:.properties.NAME},
+  properties:{adm0_a3:.properties.ADM0_A3, name:(.properties.NAME_EN // .properties.NAME)},
   geometry:.geometry
 }]}' "$TMP/countries.geojson" > "$OUT/countries.geojson"
 
@@ -29,9 +32,14 @@ echo "Fetching regions (10m, ~38 MB)…"
 curl -fsSL "$BASE/ne_10m_admin_1_states_provinces.geojson" -o "$TMP/regions.geojson"
 
 echo "Trimming and splitting regions by country…"
+# Prefer name_en (English) over name (local); 4,589 of 4,596 regions have
+# name_en (the other 7 fall back to name). 1,265 of those differ from the
+# local name (e.g. Xizang -> Tibet, Kalimantan Timur -> East Kalimantan).
+# ne_id remains the key exactly as before — this only changes the display
+# name property, never the ID scheme the user's saved data keys on.
 jq -c '[.features[]|{
   type:"Feature",
-  properties:{ne_id:.properties.ne_id, name:.properties.name,
+  properties:{ne_id:.properties.ne_id, name:(.properties.name_en // .properties.name),
               iso_3166_2:.properties.iso_3166_2, adm0_a3:.properties.adm0_a3},
   geometry:.geometry
 }]' "$TMP/regions.geojson" > "$TMP/trimmed.json"
