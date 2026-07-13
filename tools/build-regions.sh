@@ -67,7 +67,10 @@ if (( REGION_FILE_COUNT < 200 )); then
   exit 1
 fi
 
-TOTAL_REGIONS=$(jq -s '[.[].features[]|length]|add' "$OUT/regions"/*.geojson)
+# Count features, not their keys: `.features[]|length` would give each feature's
+# key count (3), summing to 3x the real total and passing this check even if
+# two-thirds of the regions had vanished.
+TOTAL_REGIONS=$(jq -s '[.[].features[]]|length' "$OUT/regions"/*.geojson)
 if (( TOTAL_REGIONS < 4000 )); then
   echo "ERROR: Only $TOTAL_REGIONS total region features across all files (expected >4000). Data may be incomplete or corrupted." >&2
   exit 1
