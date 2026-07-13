@@ -61,7 +61,10 @@ export function bannerState({ hasToken, remoteDead, pending, syncing, lastLoadSo
     return { state: "syncing", message: "Syncing to GitHub…" };
   }
   if (error) {
-    return { state: "error", message: "Unsynced changes — will retry when back online" };
+    // Not "when back online": a push-back can fail server-side (5xx, rate
+    // limit) while the machine is online throughout, and the controller
+    // retries on a backoff timer regardless of connectivity.
+    return { state: "error", message: "Unsynced changes — not saved to GitHub yet; retrying" };
   }
   if (pending) {
     return { state: "pending", message: "Unsynced changes — saving…" };
