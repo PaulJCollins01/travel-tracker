@@ -134,6 +134,16 @@ async function initialLoad() {
     // token) resolves too, using the cached copy — getLastLoadSource() is
     // the only way to tell those apart and avoid over-claiming "synced".
     lastLoadSource = token ? adapter.getLastLoadSource?.() ?? null : null;
+    // CRITICAL FIX (part 2): load() may have just merged in an offline edit
+    // the remote didn't have and failed to push it back (a network blip
+    // right after reconnecting, a conflict, ...) — needsFlush() is how the
+    // sync adapter reports that. Treat it exactly like an unflushed edit so
+    // the banner never claims "synced" for data that hasn't actually
+    // reached GitHub yet, and so the `online` retry below (and any future
+    // edit) knows there's still something to push.
+    if (token && adapter.needsFlush?.()) {
+      pending = true;
+    }
   } catch (err) {
     if (token && isTokenError(err)) {
       // A bad/expired token must never be silently treated as "offline" —
@@ -340,3 +350,36 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") flushPending();
 });
 window.addEventListener("pagehide", flushPending);
+
+// MINOR FIX: previously a flush only ever fired from the 1s post-edit
+// debounce or the visibilitychange/pagehide handlers above — there was no
+// retry on reconnect, so an edit that failed to flush while offline (or
+// while the remote was briefly unreachable) sat unflushed until the user
+// happened to make another edit. `flushPending()` already no-ops when
+// nothing is pending, so it's safe to call unconditionally here too.
+//
+// This also retries a load()-time merge that couldn't push itself back to
+// GitHub (see needsFlush() above): that case never sets store.js's internal
+// `dirty` flag (only setStatus() does), so store.flush() alone can't retry
+// it — calling adapter.load() directly re-reads the (already-merged) local
+// cache, re-merges against a fresh remote read, and re-attempts the push.
+window.addEventListener("online", () => {
+  flushPending();
+  if (token && adapter.needsFlush?.()) {
+    adapter
+      .load()
+      .then(() => {
+        lastLoadSource = adapter.getLastLoadSource?.() ?? lastLoadSource;
+        pending = Boolean(adapter.needsFlush?.());
+      })
+      .catch((err) => {
+        if (isTokenError(err)) {
+          adapter.disableRemote();
+          remoteDead = true; // latched: see the doc comment above this file's flags
+        } else {
+          console.error(err); // safe: adapters' error messages never include the token itself
+        }
+      })
+      .finally(renderBanner);
+  }
+});

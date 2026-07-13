@@ -26,9 +26,23 @@
 //      remote once disabled) rendered as "Synced to GitHub". Keeping
 //      remoteDead in its own variable, checked first, makes that
 //      unreachable no matter what the other flags do.
-//   3. syncing / pending / error describe the in-flight save cycle for the
+//   3. syncing / error / pending describe the in-flight save cycle for the
 //      CURRENT edit and take priority over the stale "how did the last
 //      load go" signal.
+//
+//      `error` is checked BEFORE `pending` here — this is the fix for the
+//      Minor "error state is unreachable" bug: main.js's runFlush() sets
+//      `pending = true` AND `error = true` in the same catch block (the
+//      edit really is still unflushed either way), so with the old
+//      ordering (pending checked first) a failed flush rendered as
+//      "Unsynced changes — saving…" forever — dishonestly implying a save
+//      was in progress when nothing was being retried and nothing was
+//      scheduled to. Checking `error` first makes that combination render
+//      as "will retry when back online" instead, which is what's actually
+//      true. `pending` alone (error still false, e.g. the moment right
+//      after an edit, before any flush has even been attempted) still
+//      renders as "pending", since error-first only changes the outcome
+//      when both flags are set together.
 //   4. otherwise fall back to what the last successful remote contact
 //      (the initial load, or a flush that actually reached the remote —
 //      never one that short-circuited because the remote was disabled)
@@ -46,11 +60,11 @@ export function bannerState({ hasToken, remoteDead, pending, syncing, lastLoadSo
   if (syncing) {
     return { state: "syncing", message: "Syncing to GitHub…" };
   }
-  if (pending) {
-    return { state: "pending", message: "Unsynced changes — saving…" };
-  }
   if (error) {
     return { state: "error", message: "Unsynced changes — will retry when back online" };
+  }
+  if (pending) {
+    return { state: "pending", message: "Unsynced changes — saving…" };
   }
   if (lastLoadSource === "remote") {
     return { state: "synced", message: "Synced to GitHub" };
