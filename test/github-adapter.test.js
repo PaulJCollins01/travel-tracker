@@ -82,6 +82,174 @@ describe("github adapter", () => {
     expect(loaded).toEqual(doc);
   });
 
+  it("raises ConflictError on a 422 sha-missing response (first-write race)", async () => {
+    const fetchFn = vi.fn(async () => ({
+      ok: false, status: 422,
+      json: async () => ({ message: 'Invalid request.\n\n"sha" wasn\'t supplied.' }),
+    }));
+    const adapter = createGithubAdapter(opts(fetchFn));
+    await expect(adapter.save({ version: 1, places: [] }, null)).rejects.toMatchObject({
+      name: "ConflictError",
+    });
+  });
+
+  it("does not treat every 422 as a conflict when the body doesn't mention sha", async () => {
+    const fetchFn = vi.fn(async () => ({
+      ok: false, status: 422,
+      json: async () => ({ message: "Some other validation error." }),
+    }));
+    const adapter = createGithubAdapter(opts(fetchFn));
+    await expect(adapter.save({ version: 1, places: [] }, null)).rejects.not.toMatchObject({
+      name: "ConflictError",
+    });
+  });
+
+  it("treats a 422 with an unparseable (non-JSON) body as a plain failure, not a crash", async () => {
+    const fetchFn = vi.fn(async () => ({
+      ok: false, status: 422,
+      json: async () => { throw new Error("not json"); },
+    }));
+    const adapter = createGithubAdapter(opts(fetchFn));
+    await expect(adapter.save({ version: 1, places: [] }, null)).rejects.toThrow();
+  });
+
+  it("end-to-end: the store merges and retries through a real first-write-race 422, instead of throwing", async () => {
+    const doc = { version: 1, places: [{ id: "a", status: "visited", updatedAt: "2026-01-01T00:00:00.000Z" }] };
+    let putCount = 0;
+    const fetchFn = vi.fn(async (url, init) => {
+      if (init?.method === "PUT") {
+        putCount++;
+        if (putCount === 1) {
+          return {
+            ok: false, status: 422,
+            json: async () => ({ message: 'Invalid request.\n\n"sha" wasn\'t supplied.' }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ content: { sha: "sha-after-merge" } }) };
+      }
+      // GET: first load() (before store.setStatus) 404s (empty remote); the
+      // conflict-retry load() inside flush() returns the "remote" doc that
+      // raced ahead of us.
+      return {
+        ok: true, status: 200,
+        json: async () => ({ content: b64(JSON.stringify(doc)), sha: "remote-sha" }),
+      };
+    });
+
+    const { createStore } = await import("../src/store.js");
+    const adapter = createGithubAdapter(opts(fetchFn));
+    const store = createStore(adapter);
+    await store.load();
+    store.setStatus({ id: "b", status: "visited" }, "visited");
+    await store.flush();
+
+    expect(putCount).toBe(2);
+    const ids = store.getAll().map((p) => p.id).sort();
+    expect(ids).toEqual(["a", "b"]);
+  });
+
+  it("uses a configurable branch (default main) for both load's ref and save's body", async () => {
+    let getUrl;
+    let putBody;
+    const fetchFn = vi.fn(async (url, init) => {
+      if (init?.method === "PUT") {
+        putBody = JSON.parse(init.body);
+        return { ok: true, status: 200, json: async () => ({ content: { sha: "s1" } }) };
+      }
+      getUrl = url;
+      return { ok: false, status: 404 };
+    });
+
+    const adapter = createGithubAdapter({
+      owner: "PaulJCollins01", repo: "travel-tracker-data",
+      path: "places.json", token: "ghp_test", branch: "trunk", fetchFn,
+    });
+    await adapter.load();
+    await adapter.save({ version: 1, places: [] }, null);
+
+    expect(getUrl).toContain("ref=trunk");
+    expect(putBody.branch).toBe("trunk");
+  });
+
+  it("defaults the branch to main when not configured", async () => {
+    let getUrl;
+    let putBody;
+    const fetchFn = vi.fn(async (url, init) => {
+      if (init?.method === "PUT") {
+        putBody = JSON.parse(init.body);
+        return { ok: true, status: 200, json: async () => ({ content: { sha: "s1" } }) };
+      }
+      getUrl = url;
+      return { ok: false, status: 404 };
+    });
+
+    const adapter = createGithubAdapter(opts(fetchFn));
+    await adapter.load();
+    await adapter.save({ version: 1, places: [] }, null);
+
+    expect(getUrl).toContain("ref=main");
+    expect(putBody.branch).toBe("main");
+  });
+
+  it("encodes and round-trips a large doc (~2000 places, past the old btoa-spread call-stack ceiling)", async () => {
+    const places = [];
+    for (let i = 0; i < 2000; i++) {
+      places.push({
+        id: `p${i}`,
+        name: i === 500 ? "Belém" : `Place ${i}`,
+        status: "visited",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      });
+    }
+    const doc = { version: 1, places };
+    let sentBody;
+    const fetchFn = vi.fn(async (url, init) => {
+      if (init?.method === "PUT") {
+        sentBody = JSON.parse(init.body);
+        return { ok: true, status: 200, json: async () => ({ content: { sha: "sha-big" } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ content: sentBody.content, sha: "sha-big" }) };
+    });
+
+    const adapter = createGithubAdapter(opts(fetchFn));
+    await adapter.save(doc, null);
+    const { doc: loaded } = await adapter.load();
+    expect(loaded).toEqual(doc);
+  });
+
+  it("treats a 201 (first-ever create) as success and returns its sha", async () => {
+    const fetchFn = vi.fn(async () => ({
+      ok: true, status: 201, json: async () => ({ content: { sha: "created-sha" } }),
+    }));
+    const adapter = createGithubAdapter(opts(fetchFn));
+    const revision = await adapter.save({ version: 1, places: [] }, null);
+    expect(revision).toBe("created-sha");
+  });
+
+  it("distinguishes rate limiting (403 with rate-limit signal) from a bad token, and does not retry it as a conflict", async () => {
+    const fetchFn = vi.fn(async () => ({
+      ok: false, status: 403,
+      headers: { get: (name) => (name.toLowerCase() === "x-ratelimit-remaining" ? "0" : null) },
+      json: async () => ({ message: "API rate limit exceeded for installation." }),
+    }));
+    const adapter = createGithubAdapter(opts(fetchFn));
+    let err;
+    try {
+      await adapter.load();
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeTruthy();
+    expect(err.name).not.toBe("ConflictError");
+    expect(err.message).toMatch(/rate limit/i);
+  });
+
+  it("still reports a bad/expired token on a plain 401", async () => {
+    const fetchFn = vi.fn(async () => ({ ok: false, status: 401, json: async () => ({ message: "Bad credentials" }) }));
+    const adapter = createGithubAdapter(opts(fetchFn));
+    await expect(adapter.load()).rejects.toThrow(/token/i);
+  });
+
   it("never includes the token in a thrown error's message", async () => {
     const token = "ghp_super_secret_token_value";
     const fetchFn = vi.fn(async () => ({ ok: false, status: 401 }));
