@@ -1,3 +1,5 @@
+import { mergePlaces } from "./store.js";
+
 const TOKEN_KEY = "travel-tracker/token";
 
 // Same "optional storage, defaults to window.localStorage" shape as
@@ -67,7 +69,32 @@ export function createSyncAdapter({ local, remote }) {
   // sync layer exists to avoid.
   let lastLoadSource = null; // "remote" | "local" | null (nothing loaded yet)
 
+  // True when the most recent load() merged in a local edit the remote
+  // didn't have and could NOT push it back (a network blip, a conflict, a
+  // rate limit — anything short of a dead token). Exposed via needsFlush()
+  // below so main.js can (a) keep the banner honest — a merged edit that
+  // hasn't actually reached GitHub must never render as "synced" — and (b)
+  // retry the push later (e.g. on the next `online` event) instead of
+  // stranding it until the user happens to make another edit.
+  let pendingMergeFlush = false;
+
   return {
+    // CRITICAL FIX: this used to do `await local.save(fromRemote.doc, null)`
+    // — blindly overwriting the local cache with whatever the remote had,
+    // with no merge. An edit that reached localStorage but never reached
+    // GitHub (e.g. made offline, or the tab closed inside the post-edit
+    // debounce window) exists ONLY in that cache. store.js's own
+    // merge-on-load protection (see doLoad()'s `dirty` branch) can't help:
+    // on a fresh page load `dirty` is false, so the cache gets clobbered
+    // before the store ever has a chance to read it — silently destroying
+    // the edit in both the cache and, via the very next load(), in memory
+    // too. The fix is to MERGE the local cache with the remote doc (reusing
+    // store.js's own mergePlaces(), not a second merge implementation), and
+    // — since store.js only ever flushes when its own `dirty` flag is set by
+    // setStatus(), which a load()-time merge never touches — to push any
+    // merge result the remote doesn't have back to GitHub right here, so it
+    // doesn't just sit unflushed in memory until another edit happens to
+    // trigger a real save.
     async load() {
       if (remoteDisabled) {
         lastLoadSource = "local";
@@ -81,15 +108,71 @@ export function createSyncAdapter({ local, remote }) {
         lastLoadSource = "local";
         return local.load(); // remote unreachable: work offline from the cache
       }
-      await local.save(fromRemote.doc, null); // refresh the cache
-      lastLoadSource = "remote";
-      return fromRemote;
+
+      const fromLocal = await local.load();
+      const remotePlaces = fromRemote.doc?.places ?? [];
+      const localPlaces = fromLocal.doc?.places ?? [];
+      const merged = mergePlaces(localPlaces, remotePlaces);
+      const mergedDoc = { version: 1, places: merged };
+
+      // Reuse mergePlaces() itself, rather than writing a second comparator,
+      // to get a normalized (cloned + id-sorted) view of the remote-only
+      // side to diff the merge result against: mergePlaces(remotePlaces, [])
+      // runs the remote data through the exact same clone/sort pipeline as
+      // `merged`, so a plain deep-equality check between the two tells us
+      // whether the merge actually added or changed anything the remote
+      // doesn't already have — i.e. whether there's an unflushed local edit
+      // that needs pushing back.
+      const remoteOnly = mergePlaces(remotePlaces, []);
+      const hasUnflushedEdits = JSON.stringify(merged) !== JSON.stringify(remoteOnly);
+
+      await local.save(mergedDoc, null); // cache the MERGE RESULT, never the bare remote doc
+
+      if (!hasUnflushedEdits) {
+        lastLoadSource = "remote";
+        pendingMergeFlush = false;
+        return { doc: mergedDoc, revision: fromRemote.revision };
+      }
+
+      // There's an edit the remote doesn't have yet — push it back now
+      // instead of leaving it stranded in memory/cache with no flush ever
+      // scheduled for it.
+      try {
+        const newRevision = await remote.save(mergedDoc, fromRemote.revision);
+        lastLoadSource = "remote";
+        pendingMergeFlush = false;
+        // The doc really did just reach GitHub at `newRevision` — returning
+        // the stale pre-push revision here would make the very next save()
+        // conflict-loop against content that's already out of date.
+        return { doc: mergedDoc, revision: newRevision };
+      } catch (err) {
+        if (isTokenError(err)) throw err; // a dead token must still surface, never swallowed
+        // Couldn't push right now (offline again, a conflict, rate limit...).
+        // The edit is safe in memory and in the cache — return it — but flag
+        // that it's still unflushed so the caller never claims "synced" for
+        // it and knows to retry the push later.
+        pendingMergeFlush = true;
+        lastLoadSource = "remote"; // the READ did genuinely reach the remote; only the push-back failed
+        return { doc: mergedDoc, revision: fromRemote.revision };
+      }
     },
 
     async save(doc, revision) {
       await local.save(doc, null); // cache first — never lose the edit
       if (remoteDisabled) return null;
-      return remote.save(doc, revision); // may throw ConflictError; store retries
+      // May throw (including ConflictError, which store.js retries) — in
+      // which case pendingMergeFlush is deliberately left untouched below.
+      const newRevision = await remote.save(doc, revision);
+      // MINOR FIX: a successful save() here genuinely pushes whatever is
+      // currently in memory — which, after a load()-time merge, includes
+      // that merged edit — to GitHub. Previously only a later load() ever
+      // cleared pendingMergeFlush, so needsFlush() kept reporting an edit as
+      // unflushed for the rest of the session even after a plain user edit's
+      // flush had already, genuinely, landed it. Clearing it here, only on a
+      // save that actually reached the remote, is what makes needsFlush()
+      // (and therefore the banner) stop over-claiming "still unflushed".
+      pendingMergeFlush = false;
+      return newRevision;
     },
 
     // Escape hatch, not part of the Adapter contract: store.js only ever
@@ -110,6 +193,12 @@ export function createSyncAdapter({ local, remote }) {
     // See lastLoadSource above. Also not part of the Adapter contract.
     getLastLoadSource() {
       return lastLoadSource;
+    },
+
+    // See pendingMergeFlush above. Also not part of the Adapter contract:
+    // an escape hatch for main.js, mirroring getLastLoadSource().
+    needsFlush() {
+      return pendingMergeFlush;
     },
   };
 }

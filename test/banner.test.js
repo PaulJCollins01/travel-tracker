@@ -59,6 +59,21 @@ describe("bannerState", () => {
     expect(bannerState({ ...base, error: true })).toMatchObject({ state: "error" });
   });
 
+  // Minor bug fix: main.js's runFlush() sets `pending = true` AND
+  // `error = true` in the very same catch block when a flush fails for a
+  // reason other than a bad token (the edit really is still unflushed
+  // either way) - so this combination is the ACTUAL state a failed,
+  // not-currently-retrying flush leaves behind, not a hypothetical one.
+  // With the old pending-before-error ordering this rendered as "Unsynced
+  // changes — saving…" forever: dishonestly implying a save was in
+  // progress when nothing was being retried and nothing was scheduled to.
+  // It must render as "error" instead, so the message matches reality.
+  it("MINOR FIX: renders 'error', not 'pending', when a failed flush leaves both flags set", () => {
+    const result = bannerState({ ...base, pending: true, error: true, syncing: false });
+    expect(result.state).toBe("error");
+    expect(result.message).not.toMatch(/saving/i);
+  });
+
   it("is 'synced' only when token present, remote alive, nothing in flight/pending/erroring, and the last contact was the remote", () => {
     expect(bannerState(base)).toMatchObject({ state: "synced" });
   });
@@ -71,23 +86,24 @@ describe("bannerState", () => {
     expect(bannerState({ ...base, lastLoadSource: null })).toMatchObject({ state: "remote-down" });
   });
 
-  it("never puts the token, or any server-controlled text, into the message", () => {
-    // Every message is one of a fixed set of hardcoded strings — this is a
-    // static assertion that the function's surface can't be made to
-    // interpolate anything, by construction (no template literals fed
-    // from `err` anywhere in the switch).
-    const messages = [
-      bannerState({ ...base, hasToken: false }),
-      bannerState({ ...base, remoteDead: true }),
-      bannerState({ ...base, syncing: true }),
-      bannerState({ ...base, pending: true }),
-      bannerState({ ...base, error: true }),
-      bannerState(base),
-      bannerState({ ...base, lastLoadSource: "local" }),
-    ].map((r) => r.message);
-    for (const m of messages) {
-      expect(typeof m).toBe("string");
-      expect(m).not.toMatch(/ghp_|github_pat_/);
-    }
+  // FIX for the vacuous test this replaces: the original asserted every
+  // message doesn't match /ghp_|github_pat_/ against a fixed, hand-written
+  // set of hardcoded strings none of which was ever going to contain that
+  // pattern — bannerState() never receives a token in the first place, so
+  // that version could never fail regardless of what the implementation
+  // did. `lastLoadSource` is the one string-typed, technically
+  // caller-supplied field this function accepts (main.js only ever sets it
+  // to "remote"/"local"/null, but nothing here enforces that), so this
+  // drives an attacker/bug-shaped value straight through it and asserts the
+  // message is still one of the fixed strings, never an echo of the input —
+  // a regression like ``message: `Last synced via ${lastLoadSource}`` `` in
+  // the fallback branch would make this fail.
+  it("never echoes lastLoadSource (the one caller-supplied string this function accepts) into the message, even if it holds a token-shaped value", () => {
+    const result = bannerState({ ...base, lastLoadSource: "ghp_super_secret_token_value" });
+    expect(result.message).not.toContain("ghp_super_secret_token_value");
+    expect(result).toMatchObject({
+      state: "remote-down",
+      message: "Sync unavailable right now — showing the last saved copy on this device",
+    });
   });
 });
