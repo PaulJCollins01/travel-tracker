@@ -28,6 +28,9 @@ jq -c '{type:"FeatureCollection",features:[.features[]|{
   geometry:.geometry
 }]}' "$TMP/countries.geojson" > "$OUT/countries.geojson"
 
+echo "Splitting overseas territories…"
+"$(dirname "$0")/split-territories.sh" "$OUT/countries.geojson"
+
 echo "Fetching regions (10m, ~38 MB)…"
 curl -fsSL "$BASE/ne_10m_admin_1_states_provinces.geojson" -o "$TMP/regions.geojson"
 
