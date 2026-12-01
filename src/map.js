@@ -14,20 +14,38 @@ export function styleForStatus(status) {
   return { fillColor: color, fillOpacity: 0.6, color, weight: 1.5, opacity: 1 };
 }
 
-function popupHtml(place, level) {
+const LEVEL_LABELS = { country: "Country", region: "Region", city: "City", attraction: "Attraction" };
+
+// Every interpolated value is either escaped (name — may come from Nominatim)
+// or drawn from a fixed vocabulary (level/status labels, palette colours).
+export function popupHtml(place, level) {
+  const current = place.status ?? null;
   const buttons = statusesFor(level)
-    .map((s) => `<button data-status="${s}">${statusLabel(s)}</button>`)
+    .map(
+      (s) =>
+        `<button type="button" class="pop-btn" data-status="${s}" style="--c:${colorFor(s)}" ` +
+        `aria-pressed="${s === current}"><i></i>${statusLabel(s)}</button>`
+    )
     .join("");
-  // escapeHtml is mandatory: place.name may come from Nominatim.
+  const clear = current
+    ? `<button type="button" class="pop-clear" data-status="">Clear mark</button>`
+    : "";
   return `
-    <div class="popup">
-      <strong>${escapeHtml(place.name)}</strong>
-      <div class="popup-status">${statusLabel(place.status ?? null)}</div>
-      <div class="popup-actions">${buttons}
-        <button data-status="" class="clear">Clear</button>
-      </div>
+    <div class="pop">
+      <div class="pop-kicker">${LEVEL_LABELS[level] ?? ""} · ${statusLabel(current)}</div>
+      <div class="pop-title">${escapeHtml(place.name)}</div>
+      <div class="pop-actions" role="group" aria-label="Mark as">${buttons}</div>
+      ${clear}
     </div>`;
 }
+
+// Hover label for an area: "France  ● Visited". Escaped like everything else.
+function tipHtml(name, status) {
+  const dot = status ? `<span class="tip-status"><i style="--c:${colorFor(status)}"></i>${statusLabel(status)}</span>` : "";
+  return `${escapeHtml(name)}${dot}`;
+}
+
+const canHover = typeof matchMedia === "function" && matchMedia("(hover: hover)").matches;
 
 export const countryIdOf = (f) => `country:${f.properties.adm0_a3}`;
 
@@ -39,8 +57,20 @@ export function pointLayerFor(level, { cityLayer, attractionLayer }) {
   return level === "attraction" ? attractionLayer : cityLayer;
 }
 
-export function createMap({ el, store, syncStatusEl }) {
-  const map = L.map(el).setView([30, 0], 2);
+// `setStatus` defaults to the store's own; main.js passes a wrapper that also
+// offers an undo toast. `notify` surfaces a one-off message to the user.
+// `viewPadding` returns the screen area covered by floating UI (the side
+// panel / bottom sheet) so fly-to and popups land in the visible part.
+export function createMap({
+  el,
+  store,
+  setStatus = (input, status) => store.setStatus(input, status),
+  notify = () => {},
+  viewPadding = () => ({ topLeft: [0, 0], bottomRight: [0, 0] }),
+}) {
+  const map = L.map(el, { zoomControl: false, worldCopyJump: true, minZoom: 2 }).setView([30, 0], 2);
+  L.control.zoom({ position: "bottomright" }).addTo(map);
+  map.attributionControl.setPrefix(false);
 
   // CARTO Voyager renders labels in Latin/English script worldwide (verified:
   // Tokyo/Nerima/Kawasaki, Moscow/Podolsk/Domodedovo appear in English rather
@@ -68,7 +98,8 @@ export function createMap({ el, store, syncStatusEl }) {
   // again.
   function openAreaPopup(layer, id, level, name, countryCode) {
     const place = store.get(id) ?? { status: null };
-    const popup = L.popup()
+    const pad = viewPadding();
+    const popup = L.popup({ autoPanPaddingTopLeft: pad.topLeft, autoPanPaddingBottomRight: pad.bottomRight })
       .setLatLng(layer.getBounds().getCenter())
       .setContent(popupHtml({ name, status: place.status ?? null }, level))
       .openOn(map);
@@ -76,18 +107,40 @@ export function createMap({ el, store, syncStatusEl }) {
     popup.getElement().querySelectorAll("button").forEach((btn) => {
       btn.addEventListener("click", () => {
         const input = countryCode ? { id, level, name, countryCode } : { id, level, name };
-        store.setStatus(input, btn.dataset.status || null);
+        const next = btn.dataset.status || null;
+        if (next !== (store.get(id)?.status ?? null)) setStatus(input, next);
         map.closePopup();
       });
     });
   }
 
+  // Hover feedback (pointer devices only — on touch the first tap would just
+  // show a tooltip): thicken the outline and show the name + status.
+  function addHover(layer, group, id, name) {
+    if (!canHover) return;
+    layer.bindTooltip(() => tipHtml(name, store.get(id)?.status ?? null), {
+      sticky: true,
+      direction: "top",
+      offset: [0, -8],
+      className: "map-tip",
+      opacity: 1,
+    });
+    layer.on("mouseover", () => {
+      const status = store.get(id)?.status ?? null;
+      layer.setStyle({ weight: status ? 3 : 1.5, opacity: 1, color: status ? colorFor(status) : "#5b6270" });
+    });
+    layer.on("mouseout", () => group().resetStyle(layer));
+    layer.on("click", () => layer.closeTooltip());
+  }
+
   const countryLayer = L.geoJSON(null, {
     style: (f) => styleForStatus(store.get(countryIdOf(f))?.status ?? null),
-    onEachFeature: (f, layer) =>
+    onEachFeature: (f, layer) => {
+      addHover(layer, () => countryLayer, countryIdOf(f), f.properties.name);
       layer.on("click", () =>
         openAreaPopup(layer, countryIdOf(f), "country", f.properties.name)
-      ),
+      );
+    },
   }).addTo(map);
 
   // Regions layer: off by default, populated lazily (see loadVisibleRegions
@@ -97,7 +150,8 @@ export function createMap({ el, store, syncStatusEl }) {
   const regionLoader = createRegionLoader();
   const regionLayer = L.geoJSON(null, {
     style: (f) => styleForStatus(store.get(regionIdOf(f))?.status ?? null),
-    onEachFeature: (f, layer) =>
+    onEachFeature: (f, layer) => {
+      addHover(layer, () => regionLayer, regionIdOf(f), f.properties.name);
       layer.on("click", (e) => {
         // Regions are painted on top of their country's polygon as separate
         // sibling <path> elements, so a click's native DOM target is only
@@ -113,7 +167,8 @@ export function createMap({ el, store, syncStatusEl }) {
         // browser — see task-7-report.md.
         L.DomEvent.stopPropagation(e);
         openAreaPopup(layer, regionIdOf(f), "region", f.properties.name, f.properties.adm0_a3);
-      }),
+      });
+    },
   });
 
   // Countries whose region file has already been fetched and added to
@@ -168,9 +223,6 @@ export function createMap({ el, store, syncStatusEl }) {
     await Promise.all(wanted.map(showRegionsFor));
   }
 
-  map.on("overlayadd", (e) => {
-    if (e.layer === regionLayer) loadVisibleRegions();
-  });
   map.on("moveend", () => {
     if (map.hasLayer(regionLayer)) loadVisibleRegions();
   });
@@ -226,8 +278,9 @@ export function createMap({ el, store, syncStatusEl }) {
   // why nothing happened and what to do (re-mark it) — silent failure is
   // the one option ruled out.
   async function flyToPlace(place) {
+    const pad = viewPadding();
     if (place?.coords) {
-      map.flyTo(place.coords, 10);
+      flyToPoint(place.coords, 10);
       return;
     }
     if (!place) return;
@@ -238,15 +291,31 @@ export function createMap({ el, store, syncStatusEl }) {
         await showRegionsFor(place.countryCode);
         layer = findAreaLayer(place.id);
       } else {
-        if (syncStatusEl) {
-          syncStatusEl.textContent =
-            `Can't jump to "${place.name}" — it was marked before the app tracked which ` +
-            `country a region belongs to. Re-mark it on the map to fix this for good.`;
-        }
+        notify(
+          `Can't jump to "${place.name}" — it was marked before the app tracked which ` +
+            `country a region belongs to. Re-mark it on the map to fix this for good.`
+        );
         return;
       }
     }
-    if (layer) map.fitBounds(layer.getBounds());
+    if (layer) {
+      map.flyToBounds(layer.getBounds(), {
+        paddingTopLeft: [pad.topLeft[0] + 24, pad.topLeft[1] + 24],
+        paddingBottomRight: [pad.bottomRight[0] + 24, pad.bottomRight[1] + 24],
+        maxZoom: 7,
+        duration: 0.8,
+      });
+    }
+  }
+
+  // flyTo() centres the point on the whole map element; offset it so it lands
+  // in the middle of the part not covered by the panel / bottom sheet.
+  function flyToPoint(latlng, zoom) {
+    const pad = viewPadding();
+    const dx = (pad.topLeft[0] - pad.bottomRight[0]) / 2;
+    const dy = (pad.topLeft[1] - pad.bottomRight[1]) / 2;
+    const target = map.project(latlng, zoom).subtract([dx, dy]);
+    map.flyTo(map.unproject(target, zoom), zoom, { duration: 0.9 });
   }
 
   // Point places (cities, attractions) are re-rendered wholesale on every
@@ -258,18 +327,25 @@ export function createMap({ el, store, syncStatusEl }) {
   const cityLayer = L.layerGroup().addTo(map);
   const attractionLayer = L.layerGroup().addTo(map);
 
-  L.control
-    .layers(
-      null,
-      {
-        Countries: countryLayer,
-        Regions: regionLayer,
-        Cities: cityLayer,
-        Attractions: attractionLayer,
-      },
-      { collapsed: false }
-    )
-    .addTo(map);
+  // The layer toggles live in main.js's own "Show on map" card rather than
+  // Leaflet's stock control; this is the API it drives.
+  const overlays = {
+    Countries: countryLayer,
+    Regions: regionLayer,
+    Cities: cityLayer,
+    Attractions: attractionLayer,
+  };
+  function setOverlay(name, on) {
+    const layer = overlays[name];
+    if (!layer) return;
+    if (on) {
+      map.addLayer(layer);
+      if (layer === regionLayer) loadVisibleRegions();
+    } else {
+      map.removeLayer(layer);
+    }
+  }
+  const isOverlayOn = (name) => map.hasLayer(overlays[name]);
 
   function renderPins() {
     // clearLayers() on both groups regardless of which is currently shown/
@@ -290,18 +366,23 @@ export function createMap({ el, store, syncStatusEl }) {
         color: "#ffffff", // white ring separates the pin from busy tiles
         fillOpacity: 1,
       }).addTo(target);
+      if (canHover) {
+        marker.bindTooltip(tipHtml(p.name, p.status), { direction: "top", offset: [0, -8], className: "map-tip", opacity: 1 });
+      }
 
       marker.on("click", () => {
-        const popup = L.popup()
+        marker.closeTooltip();
+        const pad = viewPadding();
+        const popup = L.popup({ autoPanPaddingTopLeft: pad.topLeft, autoPanPaddingBottomRight: pad.bottomRight })
           .setLatLng(p.coords)
           .setContent(popupHtml(p, p.level))
           .openOn(map);
         popup.getElement().querySelectorAll("button").forEach((btn) => {
           btn.addEventListener("click", () => {
-            store.setStatus(
-              { id: p.id, level: p.level, name: p.name, coords: p.coords },
-              btn.dataset.status || null
-            );
+            const next = btn.dataset.status || null;
+            if (next !== p.status) {
+              setStatus({ id: p.id, level: p.level, name: p.name, coords: p.coords }, next);
+            }
             map.closePopup();
           });
         });
@@ -311,5 +392,16 @@ export function createMap({ el, store, syncStatusEl }) {
 
   store.subscribe(renderPins);
 
-  return { map, loadCountries, refresh, openAreaPopup, renderPins, flyToPlace };
+  return {
+    map,
+    loadCountries,
+    refresh,
+    openAreaPopup,
+    renderPins,
+    flyToPlace,
+    flyToPoint,
+    setOverlay,
+    isOverlayOn,
+    overlayNames: Object.keys(overlays),
+  };
 }

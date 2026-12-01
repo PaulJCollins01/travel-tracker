@@ -45,32 +45,33 @@ export function createList({ el, store, onSelect }) {
   // working around it with a save/restore-selection dance; it's also just
   // less DOM work per keystroke.
   //
+  // Filters are chip rows (buttons with aria-pressed) rather than <select>s:
+  // one tap instead of two, and each chip shows how many places it matches.
   // LEVELS/STATUSES are a fixed vocabulary (not attacker-shaped data), but
   // escapeHtml() is used anyway per the security note below, at zero cost.
-  const levelOptions = LEVELS.map((l) => `<option value="${escapeHtml(l)}">${escapeHtml(l)}</option>`).join("");
-  const statusOptions = STATUSES.map(
-    (s) => `<option value="${escapeHtml(s)}">${escapeHtml(statusLabel(s))}</option>`
-  ).join("");
+  const chip = (group, value, label, color) =>
+    `<button type="button" class="chip" data-group="${group}" data-value="${escapeHtml(value)}" ` +
+    `aria-pressed="${value === ""}"${color ? ` style="--c:${color}"` : ""}>` +
+    `${color ? "<i></i>" : ""}${escapeHtml(label)} <span class="n"></span></button>`;
+  const statusChips = [chip("status", "", "All")]
+    .concat(STATUSES.map((s) => chip("status", s, statusLabel(s), colorFor(s))))
+    .join("");
+  const levelChips = [chip("level", "", "All levels")]
+    .concat(LEVELS.map((l) => chip("level", l, groupLabel(l))))
+    .join("");
 
   el.innerHTML = `
     <div class="list-filters">
-      <input id="list-q" type="search" placeholder="Search your places…" />
-      <select id="list-level">
-        <option value="">All levels</option>
-        ${levelOptions}
-      </select>
-      <select id="list-status">
-        <option value="">All statuses</option>
-        ${statusOptions}
-      </select>
+      <input id="list-q" type="search" placeholder="Filter your places…" aria-label="Filter your places" />
+      <div class="chips" role="group" aria-label="Filter by status">${statusChips}</div>
+      <div class="chips" role="group" aria-label="Filter by level">${levelChips}</div>
     </div>
     <div class="list-count"></div>
     <div class="list-results"></div>
   `;
 
   const qInput = el.querySelector("#list-q");
-  const levelSelect = el.querySelector("#list-level");
-  const statusSelect = el.querySelector("#list-status");
+  const chips = [...el.querySelectorAll(".chip")];
   const countEl = el.querySelector(".list-count");
   const resultsEl = el.querySelector(".list-results");
 
@@ -92,6 +93,22 @@ export function createList({ el, store, onSelect }) {
 
     countEl.textContent = `${matches.length} place${matches.length === 1 ? "" : "s"}`;
 
+    // Chip counts: how many places each chip would show, given the *other*
+    // filters — so the numbers always predict what a tap will produce.
+    for (const c of chips) {
+      const n = filterPlaces(store.getAll(), { ...filters, [c.dataset.group]: c.dataset.value }).length;
+      c.querySelector(".n").textContent = String(n);
+      c.setAttribute("aria-pressed", String(filters[c.dataset.group] === c.dataset.value));
+    }
+
+    if (matches.length === 0) {
+      const anyMarked = filterPlaces(store.getAll(), {}).length > 0;
+      resultsEl.innerHTML = anyMarked
+        ? `<div class="empty"><strong>No matches</strong>Try a different filter.</div>`
+        : `<div class="empty"><strong>No places yet</strong>Click a country on the map, or search above to add a city.</div>`;
+      return;
+    }
+
     // Every interpolated value below is either escaped (names, ids) or drawn
     // from a fixed vocabulary (colorFor/statusLabel/groupLabel return
     // constants). Names and ids are attacker-shaped (Nominatim, and a
@@ -101,7 +118,7 @@ export function createList({ el, store, onSelect }) {
       .map(
         (g) => `
         <section>
-          <h2>${groupLabel(g.level)}</h2>
+          <h2><span>${groupLabel(g.level)}</span><span>${g.items.length}</span></h2>
           <ul>
             ${g.items
               .map(
@@ -109,7 +126,8 @@ export function createList({ el, store, onSelect }) {
               <li data-id="${escapeHtml(p.id)}" tabindex="0" role="button">
                 <i class="dot" style="background:${colorFor(p.status)}"></i>
                 <span class="name">${escapeHtml(p.name)}</span>
-                <span class="status">${escapeHtml(statusLabel(p.status))}</span>
+                <span class="status" style="--c:${colorFor(p.status)}">${escapeHtml(statusLabel(p.status))}</span>
+                <svg class="icon chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg>
               </li>`
               )
               .join("")}
@@ -139,16 +157,21 @@ export function createList({ el, store, onSelect }) {
     filters.query = e.target.value;
     renderResults();
   });
-  levelSelect.addEventListener("change", (e) => {
-    filters.level = e.target.value;
-    renderResults();
-  });
-  statusSelect.addEventListener("change", (e) => {
-    filters.status = e.target.value;
-    renderResults();
-  });
+  for (const c of chips) {
+    c.addEventListener("click", () => {
+      filters[c.dataset.group] = c.dataset.value;
+      renderResults();
+    });
+  }
 
   store.subscribe(renderResults);
   renderResults();
-  return { refresh: renderResults };
+  // Lets the overview's stat tiles open the list pre-filtered.
+  function setFilters(next) {
+    Object.assign(filters, { level: "", status: "", query: "" }, next);
+    qInput.value = filters.query;
+    renderResults();
+  }
+
+  return { refresh: renderResults, setFilters };
 }
