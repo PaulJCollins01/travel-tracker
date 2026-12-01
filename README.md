@@ -21,6 +21,21 @@ The site is served from GitHub Pages off the `main` branch root. Pushing to
 
 ## Files
 
-- `index.html` — page shell, loads Leaflet from CDN
-- `styles.css` — layout; the map fills the space below the header
-- `app.js` — map setup, tile layer, markers
+- `index.html` — page shell: full-screen map, side panel (bottom sheet on
+  mobile), layer card, toast, sync dialog
+- `styles.css` — design tokens (light + dark), layout and components
+- `src/main.js` — wires everything together: sync, map, search, panel tabs
+- `src/map.js` — Leaflet map, country/region/pin layers, popups, hover
+- `src/overview.js` / `src/stats.js` — the Overview tab and the pure stats behind it
+- `src/list.js` — the filterable "My places" list
+- `src/sheet.js` — draggable bottom sheet for narrow screens
+- `src/toast.js` — transient messages (e.g. "Japan · Visited — Undo")
+- `src/store.js`, `src/sync*.js`, `src/adapters/` — local-first storage and GitHub sync
+- `data/` — country/region GeoJSON and `continents.json`
+  (rebuild with `tools/build-regions.sh` and `tools/build-continents.sh`)
+
+## Tips
+
+- Press `/` to jump to search; arrow keys + Enter pick a result.
+- Every mark shows an Undo toast for a few seconds.
+- Overview tiles open the list pre-filtered (e.g. bucket list).
