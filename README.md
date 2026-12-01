@@ -37,6 +37,7 @@ The site is served from GitHub Pages off the `main` branch root. Pushing to
 
 ## Tips
 
-- Press `/` to jump to search; arrow keys + Enter pick a result.
+- Press `/` to jump to search; arrow keys + Enter pick a result. Search only
+  shows you the place — mark it from the popup if you want to.
 - Every mark shows an Undo toast for a few seconds.
 - Overview tiles open the list pre-filtered (e.g. bucket list).

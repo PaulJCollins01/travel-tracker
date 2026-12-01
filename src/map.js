@@ -372,22 +372,75 @@ export function createMap({
 
       marker.on("click", () => {
         marker.closeTooltip();
-        const pad = viewPadding();
-        const popup = L.popup({ autoPanPaddingTopLeft: pad.topLeft, autoPanPaddingBottomRight: pad.bottomRight })
-          .setLatLng(p.coords)
-          .setContent(popupHtml(p, p.level))
-          .openOn(map);
-        popup.getElement().querySelectorAll("button").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            const next = btn.dataset.status || null;
-            if (next !== p.status) {
-              setStatus({ id: p.id, level: p.level, name: p.name, coords: p.coords }, next);
-            }
-            map.closePopup();
-          });
-        });
+        openPointPopup({ id: p.id, level: p.level, name: p.name, coords: p.coords });
       });
     }
+  }
+
+  // Popup for a point place (city/attraction), marked or not. The status is
+  // read from the store at open time, so an unmarked search result shows
+  // "Unmarked" with no button pressed. Nothing is written unless a button is
+  // actually tapped.
+  function openPointPopup(input) {
+    const current = store.get(input.id)?.status ?? null;
+    const pad = viewPadding();
+    const popup = L.popup({
+      autoPanPaddingTopLeft: pad.topLeft,
+      autoPanPaddingBottomRight: pad.bottomRight,
+      offset: [0, -4],
+    })
+      .setLatLng(input.coords)
+      .setContent(popupHtml({ name: input.name, status: current }, input.level))
+      .openOn(map);
+    popup.getElement().querySelectorAll("button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.status || null;
+        if (next !== current) setStatus(input, next);
+        map.closePopup();
+      });
+    });
+    return popup;
+  }
+
+  // Search results: show where the place is without marking it. A temporary
+  // dashed ring sits on the spot while its popup is open; closing the popup
+  // (or picking another result) removes it. Marking from that popup goes
+  // through setStatus like any other mark, and renderPins draws the real pin.
+  let searchMarker = null;
+  let searchSeq = 0;
+  function clearSearchMarker() {
+    if (searchMarker) map.removeLayer(searchMarker);
+    searchMarker = null;
+  }
+  function showSearchResult(place) {
+    const mySeq = ++searchSeq;
+    map.closePopup();
+    clearSearchMarker();
+    searchMarker = L.circleMarker(place.coords, {
+      radius: 10,
+      color: "#15171c",
+      weight: 2.5,
+      dashArray: "4 3",
+      fillColor: "#ffffff",
+      fillOpacity: 0.85,
+      interactive: false,
+    }).addTo(map);
+
+    // Open the popup once the fly-to settles; opening mid-flight would make
+    // its own auto-pan fight the animation. The timeout covers the case
+    // where the map is already there and no moveend fires.
+    let opened = false;
+    const open = () => {
+      if (opened || mySeq !== searchSeq) return; // superseded by a newer search
+      opened = true;
+      const popup = openPointPopup(place);
+      popup.on("remove", () => {
+        if (mySeq === searchSeq) clearSearchMarker();
+      });
+    };
+    map.once("moveend", open);
+    setTimeout(open, 1500);
+    flyToPoint(place.coords, 10);
   }
 
   store.subscribe(renderPins);
@@ -399,6 +452,7 @@ export function createMap({
     openAreaPopup,
     renderPins,
     flyToPlace,
+    showSearchResult,
     flyToPoint,
     setOverlay,
     isOverlayOn,

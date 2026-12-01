@@ -151,7 +151,7 @@ function markPlace(input, status) {
   });
 }
 
-const { map, loadCountries, renderPins, flyToPlace, flyToPoint, setOverlay, isOverlayOn, overlayNames } =
+const { map, loadCountries, renderPins, flyToPlace, showSearchResult, setOverlay, isOverlayOn, overlayNames } =
   createMap({
     el: document.getElementById("map"),
     store,
@@ -287,7 +287,7 @@ const searchSpinner = document.querySelector(".search-spinner");
 // City / Attraction segmented control. `searchLevel.value` mirrors the old
 // <select> so the search call below reads the same way it always did.
 const searchLevel = { value: "city" };
-const PLACEHOLDERS = { city: "Add a city…", attraction: "Add an attraction…" };
+const PLACEHOLDERS = { city: "Search for a city…", attraction: "Search for an attraction…" };
 searchLevelGroup.querySelectorAll("button").forEach((btn) => {
   btn.addEventListener("click", () => {
     searchLevel.value = btn.dataset.value;
@@ -327,12 +327,9 @@ function choose(r) {
   searchInput.value = "";
   searchInput.blur();
   if (sheet.isMobile()) sheet.snap("peek");
-  // Never downgrade a place that's already marked (e.g. searching for a city
-  // you've visited would otherwise reset it to "want"): just go there.
-  if (!store.get(r.id)?.status) {
-    markPlace({ id: r.id, level: r.level, name: r.name, coords: r.coords }, "want");
-  }
-  flyToPoint(r.coords, 10);
+  // Search only finds and shows: nothing is marked until the user picks a
+  // status in the popup that opens on the place.
+  showSearchResult({ id: r.id, level: r.level, name: r.name, coords: r.coords });
 }
 
 const PIN_ICON =
