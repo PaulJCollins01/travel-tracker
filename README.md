@@ -31,8 +31,9 @@ The site is served from GitHub Pages off the `main` branch root. Pushing to
 - `src/sheet.js` — draggable bottom sheet for narrow screens
 - `src/toast.js` — transient messages (e.g. "Japan · Visited — Undo")
 - `src/store.js`, `src/sync*.js`, `src/adapters/` — local-first storage and GitHub sync
-- `data/` — country/region GeoJSON and `continents.json`
-  (rebuild with `tools/build-regions.sh` and `tools/build-continents.sh`)
+- `data/` — country/region GeoJSON, `continents.json` and `areas.json` (km² per
+  country). Rebuild with `tools/build-regions.sh`, `tools/build-continents.sh`
+  and `node tools/build-areas.mjs` (re-run the latter two after the first).
 
 ## Tips
 

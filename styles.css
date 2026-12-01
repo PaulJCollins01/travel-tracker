@@ -766,6 +766,51 @@ button {
   color: var(--fg-2);
 }
 
+.area-card {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.area-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.area-label {
+  font-weight: 600;
+}
+
+.area-pct {
+  font-size: 20px;
+  font-weight: 750;
+  letter-spacing: -0.02em;
+}
+
+.area-bar {
+  height: 8px;
+  margin: 8px 0 7px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.area-bar i {
+  display: block;
+  height: 100%;
+  min-width: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--lived), var(--visited));
+  transition: width 0.6s var(--ease);
+}
+
+.area-sub {
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .tiles {
   display: grid;
   grid-template-columns: repeat(2, 1fr);

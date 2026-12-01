@@ -209,13 +209,20 @@ updateTabCount();
 
 // Continent lookup for the overview. Optional: without it the overview still
 // renders, just with empty continent bars and no "% of world" denominator.
-const continents = await fetch("./data/continents.json")
-  .then((res) => (res.ok ? res.json() : {}))
-  .catch(() => ({}));
+// Same for areas.json: missing → land-area stat reads 0%.
+const loadJson = (url) =>
+  fetch(url)
+    .then((res) => (res.ok ? res.json() : {}))
+    .catch(() => ({}));
+const [continents, areas] = await Promise.all([
+  loadJson("./data/continents.json"),
+  loadJson("./data/areas.json"),
+]);
 createOverview({
   el: tabs.stats.panel,
   store,
   continents,
+  areas,
   onOpenList: (filters) => {
     list.setFilters(filters);
     showTab("list");

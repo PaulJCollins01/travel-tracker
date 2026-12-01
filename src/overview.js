@@ -1,5 +1,5 @@
 import { colorFor, STATUSES, statusLabel } from "./colors.js";
-import { computeStats, formatPercent } from "./stats.js";
+import { computeStats, formatPercent, formatArea } from "./stats.js";
 
 // Ring geometry: r = 38 in a 0..84 viewBox → circumference 2πr.
 const R = 38;
@@ -37,9 +37,9 @@ function stack(counts, total) {
  * tracker should show. Everything rendered here is numbers or fixed labels —
  * no place names — so there's nothing attacker-shaped to escape.
  */
-export function createOverview({ el, store, continents, onOpenList }) {
+export function createOverview({ el, store, continents, areas, onOpenList }) {
   function render() {
-    const s = computeStats(store.getAll(), continents);
+    const s = computeStats(store.getAll(), continents, areas);
     const c = s.byLevel.country;
 
     const tile = (num, of, label, filter) =>
@@ -64,6 +64,15 @@ export function createOverview({ el, store, continents, onOpenList }) {
           ? `<div class="empty"><strong>Start your map</strong>Click any country to mark it as lived, visited or on your bucket list.</div>`
           : ""
       }
+
+      <div class="area-card">
+        <div class="area-top">
+          <span class="area-label">Land area covered</span>
+          <span class="area-pct">${formatPercent(s.area.percent)}</span>
+        </div>
+        <div class="area-bar"><i style="width:${Math.min(100, s.area.percent)}%"></i></div>
+        <div class="area-sub">${formatArea(s.area.been)} of ${formatArea(s.area.total)} of the world's land</div>
+      </div>
 
       <div class="tiles">
         <div class="tile">
