@@ -47,8 +47,8 @@ export function createMap({ el, store, syncStatusEl }) {
   // than local script, unlike stock OSM tiles). CARTO's terms require
   // crediting both OSM (source data) and CARTO (rendering) — both are kept
   // below.
-  L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
-    subdomains: "abcd",
+  L.tileLayer("https://basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png?key=cb1_5ja2_1_dbd835dda582fb7fc745adde", {
+   subdomains: "abcd",
     maxZoom: 20,
     attribution:
       '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors ' +
